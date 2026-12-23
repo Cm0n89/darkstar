@@ -1,6 +1,6 @@
 ## Purpose
 
-Controls how many threads the Kepler CBC solve uses (automatic detection of available CPU cores with an optional `kepler.solver_threads` override), and the default solve time limit.
+Controls how many threads the Kepler solve uses (automatic detection of available CPU cores with an optional `kepler.solver_threads` override), and the default solve time limit.
 
 ## Requirements
 

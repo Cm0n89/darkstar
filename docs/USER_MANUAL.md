@@ -131,8 +131,9 @@ Use **EV Charge** in the dashboard command bar when you want the car charged *no
 *   The car's SoC sensor often updates only every few minutes, so the car may end a few percent above the target.
 
 ### Water heating and the battery
-While water heats, planned or not, your battery may power the rest of the house but never the heater. Darkstar lowers the inverter's discharge limit to the measured house load on each executor tick, and restores it when heating ends.
+While water heats, planned or not, your battery may power the rest of the house but not the heater. Darkstar lowers the inverter's discharge limit to the measured house load on each executor tick (every 60 seconds by default), and restores it when heating ends.
 
+*   Between two ticks the limit does not change. If house use drops, or a heater starts by itself, a little battery power can reach the heater until the next tick.
 *   Discharge is blocked completely instead when the limit cannot be trusted: the house load reading is missing or old, a heater's power sensor is unavailable, a planned heater has no sensor or an old reading, or the limit cannot be written.
 *   It is also blocked completely on inverters where Darkstar cannot set the limit (Fronius), and when the house load is below the smallest limit the inverter accepts (Deye: 15 A).
 *   While an EV charges, discharge stays fully blocked.

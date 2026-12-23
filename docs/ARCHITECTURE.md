@@ -393,7 +393,7 @@ The executor uses a 4-level temperature system for water heater control:
 The Executor includes a dedicated controller for EV charging state management.
 
 **Core Responsibilities:**
-- **Source Isolation**: While an EV charges, the executor blocks house battery discharge. While a water heater heats (planned, or detected by its power sensor), it limits discharge to the measured house load, re-checked every tick. It blocks discharge fully when that limit cannot be trusted or applied, or the inverter profile cannot set one. The EV block wins.
+- **Source Isolation**: While an EV charges, the executor blocks house battery discharge. While a water heater heats (planned, or detected by its power sensor), it limits discharge to the measured house load, re-checked every tick (between ticks a drop in house load or an unplanned start can briefly put some battery power into the heater). It blocks discharge fully when that limit cannot be trusted or applied, or the inverter profile cannot set one. The EV block wins.
 - **Heartbeat Safety**: If the planner fails to provide a new plan within 30 minutes, the executor auto-stops the EV charger for safety.
 - **Re-plan Trigger**: Hooks into the Home Assistant `plug_sensor` to trigger an immediate `PlannerPipeline` run upon connection.
 - **Single on/off decision**: `_charger_should_be_on(slot, charger_id)` is the one predicate used by the surplus/phase-mode step, the load balancer input and the switch/current actuation. It is true for planned power, `ev_keep_on`, or an active manual charge.

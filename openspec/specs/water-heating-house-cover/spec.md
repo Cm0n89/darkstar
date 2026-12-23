@@ -2,7 +2,7 @@
 
 ## Purpose
 
-While a water heater heats, lets the home battery supply the house load but never the heater, falling back to a full discharge block whenever that cannot be guaranteed.
+While a water heater heats, lets the home battery supply the house load but not the heater, re-checked every executor tick (a change between two ticks can briefly put some battery power into the heater), falling back to a full discharge block whenever that cannot be guaranteed.
 
 ## Requirements
 
