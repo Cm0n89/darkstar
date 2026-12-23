@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from backend.core.ha_client import PowerReading
 from backend.loads.base import DeferrableLoad, LoadType
 from backend.loads.service import LoadDisaggregator
 
@@ -54,10 +55,12 @@ def test_load_registration(disaggregator):
 async def test_update_current_power(disaggregator):
     """Test fetching power from HA sensors with unit-aware normalization."""
     with patch(
-        "backend.loads.service.get_ha_sensor_kw_normalized", new_callable=AsyncMock
+        "backend.loads.service.get_ha_sensor_kw_reading", new_callable=AsyncMock
     ) as mock_get:
         # sensor.water_heater_power -> 3.0 kW, sensor.ev_power -> 5.5 kW
-        mock_get.side_effect = lambda sensor, **_kw: 3.0 if "water" in sensor else 5.5
+        mock_get.side_effect = lambda sensor, **_kw: PowerReading(
+            3.0 if "water" in sensor else 5.5, None
+        )
 
         total_controllable = await disaggregator.update_current_power()
 
@@ -71,9 +74,11 @@ async def test_update_current_power(disaggregator):
 async def test_update_current_power_failure(disaggregator):
     """Test handling of sensor failures."""
     with patch(
-        "backend.loads.service.get_ha_sensor_kw_normalized", new_callable=AsyncMock
+        "backend.loads.service.get_ha_sensor_kw_reading", new_callable=AsyncMock
     ) as mock_get:
-        mock_get.side_effect = lambda sensor, **_kw: None if "water" in sensor else 5.5
+        mock_get.side_effect = lambda sensor, **_kw: (
+            None if "water" in sensor else PowerReading(5.5, None)
+        )
 
         total_controllable = await disaggregator.update_current_power()
 
@@ -169,9 +174,9 @@ class TestARC15EntityArrays:
     async def test_arc15_update_current_power(self, mock_config_arc15):
         disaggregator = LoadDisaggregator(mock_config_arc15)
         with patch(
-            "backend.loads.service.get_ha_sensor_kw_normalized", new_callable=AsyncMock
+            "backend.loads.service.get_ha_sensor_kw_reading", new_callable=AsyncMock
         ) as mock_get:
-            mock_get.side_effect = lambda s, **_kw: 3.0 if "vvb" in s else 5.5
+            mock_get.side_effect = lambda s, **_kw: PowerReading(3.0 if "vvb" in s else 5.5, None)
             total = await disaggregator.update_current_power()
             assert total == 8.5
             assert disaggregator.get_load_by_id("main_tank").current_power_kw == 3.0
@@ -275,7 +280,7 @@ async def test_water_active_cutoff_leaves_idle_in_live_base_load(raw_kw, active_
         }
     )
     with patch(
-        "backend.loads.service.get_ha_sensor_kw_normalized", new=AsyncMock(return_value=raw_kw)
+        "backend.loads.service.get_ha_sensor_kw_reading", new=AsyncMock(return_value=PowerReading(raw_kw, None))
     ):
         controllable = await service.update_current_power()
     assert controllable == pytest.approx(active_kw)

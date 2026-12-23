@@ -166,6 +166,8 @@ modes:
 behavior:
   control_unit: "A"
   min_charge_a: 10.0
+  # Idle still writes 15 A (grid profile), so a smaller discharge limit is unusable.
+  min_discharge_a: 15
   round_step_a: 5.0
   write_threshold_a: 5.0
   mode_settling_ms: 100

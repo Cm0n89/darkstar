@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from backend.core.ev_power import charger_disabled_reason, charger_max_kw, nominal_voltage_v
-from backend.core.ha_client import get_ha_sensor_kw_normalized
+from backend.core.ha_client import get_ha_sensor_kw_reading
 from backend.core.power_sensors import EV_POWER, WATER_POWER
 from backend.core.water_heating import (
     DEFAULT_IDLE_POWER_THRESHOLD_KW,
@@ -14,7 +15,18 @@ from backend.core.water_heating import (
 
 from .base import DeferrableLoad, LoadType
 
+if TYPE_CHECKING:
+    from datetime import datetime
+
 logger = logging.getLogger("loads")
+
+
+@dataclass(frozen=True)
+class HeaterReading:
+    """Last polled power of one water heater; ``power_kw`` is None when unavailable."""
+
+    power_kw: float | None
+    updated_at: datetime | None
 
 
 class LoadDisaggregator:
@@ -221,7 +233,7 @@ class LoadDisaggregator:
     async def update_current_power(self) -> float:
         """Fetch current power for all loads and return the total controllable load (kW).
 
-        Uses get_ha_sensor_kw_normalized to correctly handle both W-reporting
+        Uses get_ha_sensor_kw_reading to correctly handle both W-reporting
         and kW-reporting sensors by resolving each sensor's unit (reported by HA, else the user's override).
         """
         total_controllable_kw = 0.0
@@ -235,7 +247,9 @@ class LoadDisaggregator:
                     if load.id in self._ev_charger_ids
                     else None
                 )
-                val = await get_ha_sensor_kw_normalized(load.sensor_key, path_key=path_key)
+                reading = await get_ha_sensor_kw_reading(load.sensor_key, path_key=path_key)
+                val = None if reading is None else reading.kw
+                load.power_updated_at = None if reading is None else reading.updated_at
                 was_healthy = load.is_healthy
                 if val is None:
                     load.is_healthy = False
@@ -338,3 +352,21 @@ class LoadDisaggregator:
             if load and load.is_healthy:
                 total_water_kw += load.current_power_kw
         return total_water_kw
+
+    def water_heater_reading(self, heater_id: str) -> HeaterReading | None:
+        """Last polled reading of one heater; None when it has no registered power sensor."""
+        load = self.loads_registry.get(heater_id)
+        if load is None or heater_id not in self._water_idle_cutoffs_kw:
+            return None
+        return HeaterReading(
+            power_kw=load.current_power_kw if load.is_healthy else None,
+            updated_at=load.power_updated_at,
+        )
+
+    def water_heater_readings(self) -> dict[str, HeaterReading]:
+        """Last polled reading of every heater that has a power sensor."""
+        readings = {
+            heater_id: self.water_heater_reading(heater_id)
+            for heater_id in self._water_idle_cutoffs_kw
+        }
+        return {key: value for key, value in readings.items() if value is not None}

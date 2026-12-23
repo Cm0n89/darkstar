@@ -43,13 +43,13 @@ from backend.core.ev_live_state import (
 )
 from backend.core.ev_plug import is_unreachable_state
 from backend.core.exception_text import describe_exception
-from backend.core.ha_client import resolve_power_unit
+from backend.core.ha_client import normalize_power_for_entity, resolve_power_unit
 from backend.core.ha_timestamps import reading_timestamp
-from backend.core.power_sensors import EV_PHASE_POWER, LOAD_DEVICE_POWER
+from backend.core.power_sensors import EV_PHASE_POWER, LOAD_DEVICE_POWER, LOAD_POWER
 
 # Import existing HA config loader
 from backend.core.secrets import load_home_assistant_config
-from backend.loads.service import LoadDisaggregator
+from backend.loads.service import HeaterReading, LoadDisaggregator
 
 from .actions import (
     ENTITY_UNAVAILABLE_ERROR,
@@ -63,12 +63,18 @@ from .config import (
     BalancedLoadConfig,
     BalancedLoadType,
     EVChargerDeviceConfig,
+    ExecutorConfig,
     ProtectionPointConfig,
     heal_give_way_order,
     load_executor_config,
     load_yaml,
 )
-from .controller import BatteryPlanState, ControllerDecision, make_decision
+from .controller import (
+    BatteryPlanState,
+    ControllerDecision,
+    discharge_cap_command,
+    make_decision,
+)
 from .device_history import DeviceHistoryRecorder
 from .ev_surplus import (
     EVSurplusController,
@@ -99,6 +105,7 @@ from .override import (
     evaluate_overrides,
 )
 from .phase_readings import parse_point_reading
+from .profiles import InverterProfile
 from .protection_history import ProtectionHistoryRecorder
 from .tick_stats import TICK_STATS_KEY, TickFailure, TickStats
 
@@ -262,6 +269,10 @@ _EV_PHASE_ACTIVE_THRESHOLD_W = 100.0
 _EV_SURPLUS_ACTIVE_KW = 0.01
 # Heating above this counts as active for water source isolation (planned or measured).
 _WATER_ISOLATION_ACTIVE_KW = 0.1
+
+# Power readings older than this (or three ticks, if longer) cannot size the
+# water heating discharge limit.
+_CAP_READING_MIN_MAX_AGE_S = 180
 
 # Minimum seconds between repeated warnings for the same faulty sensor entity.
 _SENSOR_WARN_INTERVAL_S = 300.0
@@ -534,6 +545,10 @@ class ExecutorEngine:
         # Water source isolation: transition-only logging state
         self._water_detected_last_tick = False
         self._water_power_fetch_failed = False
+        # Why water heating currently blocks discharge fully (None: limited or idle).
+        self._water_block_cause: str | None = None
+        # (house load kW, monotonic time) of the previous tick, for the discharge limit.
+        self._house_load_prev: tuple[float, float] | None = None
 
         # REV F76 Phase 5: Fail-safe error tracking (Issue 1 fix)
         self._ev_power_fetch_failed = False
@@ -2107,25 +2122,56 @@ class ExecutorEngine:
                 or any(original_slot.water_heating_boost.values())
             )
             actual_water_heating: bool = actual_water_power_kw > _WATER_ISOLATION_ACTIVE_KW
+            heater_readings = (
+                self._load_disaggregator.water_heater_readings()
+                if poll_water and not self._water_power_fetch_failed
+                else {}
+            )
+            heaters_readable = not self._water_power_fetch_failed and all(
+                reading.power_kw is not None for reading in heater_readings.values()
+            )
+            # Tracked on every tick so the limit can use the previous one.
+            house_load_kw = self._house_load_kw(
+                state, actual_water_power_kw, actual_ev_power_kw, heaters_readable, now
+            )
             if (planned_water_heating or actual_water_heating) and self._has_battery:
                 if not self._water_detected_last_tick:
                     if actual_water_heating and not planned_water_heating:
                         logger.info(
-                            "Water heating detected: %.2f kW (not in schedule) - Source isolation active (blocking discharge)",
+                            "Water heating detected: %.2f kW (not in schedule) - Source isolation active (limiting battery discharge)",
                             actual_water_power_kw,
                         )
                     else:
                         logger.info(
-                            "Water heating active: %.1f kW scheduled, %.2f kW actual - Source isolation: Blocking battery discharge",
+                            "Water heating active: %.1f kW scheduled, %.2f kW actual - Source isolation: Limiting battery discharge",
                             original_slot.water_kw,
                             actual_water_power_kw,
                         )
                     self._water_detected_last_tick = True
-                # Only discharge changes (and the flag); the EV flag set above stays.
-                slot = replace(slot, discharge_kw=0.0, discharge_blocked_by_water=True)
+                block_cause = self._water_block_cause_for(
+                    original_slot,
+                    state,
+                    heater_readings,
+                    heaters_readable,
+                    house_load_kw,
+                    now,
+                    config,
+                    profile,
+                )
+                ev_blocks = slot.discharge_blocked_by_ev
+                if block_cause != self._water_block_cause and block_cause is not None:
+                    logger.info("Water heating blocks battery discharge: %s", block_cause)
+                self._water_block_cause = block_cause
+                # EV isolation wins: it already blocks everything.
+                if ev_blocks or block_cause is not None or house_load_kw is None:
+                    slot = replace(slot, discharge_kw=0.0, discharge_blocked_by_water=True)
+                else:
+                    slot = replace(slot, discharge_cap_w=house_load_kw * 1000.0)
                 water_reason = self._build_water_reason_note(
                     original_slot.water_kw, actual_water_power_kw
                 )
+                if block_cause is not None:
+                    water_reason = f"{water_reason} ({block_cause})"
                 ev_isolation_reason = (
                     f"{ev_isolation_reason} | {water_reason}"
                     if ev_isolation_reason
@@ -2137,6 +2183,7 @@ class ExecutorEngine:
                         "Water heating ended - Source isolation: Resuming normal battery operation"
                     )
                 self._water_detected_last_tick = False
+                self._water_block_cause = None
 
             decision = make_decision(
                 slot,
@@ -2383,6 +2430,17 @@ class ExecutorEngine:
                     # Fix Issue 0: Await expected coroutine properly
                     profile_results = await self.dispatcher.execute(decision)
                     action_results.extend(profile_results)
+                    # A discharge limit that could not be applied changes the decision.
+                    self.status.last_action = decision.reason
+                    if decision.discharge_cap is not None:
+                        # Latch the fallback's SoC hold so it only ratchets up;
+                        # an applied limit needs no hold.
+                        self._battery_plan_state.water_hold_soc = (
+                            decision.soc_target
+                            if decision.mode_intent == "idle"
+                            and decision.cap_fallback_soc_target is not None
+                            else None
+                        )
                     await self._process_reverts(now)
                     if (
                         balancer_status.battery_output is not None
@@ -3086,6 +3144,106 @@ class ExecutorEngine:
             self._warn_sensor(entity or "?", f"non-numeric state {raw!r}")
             return None
 
+    def _reading_is_fresh(self, updated_at: datetime | None, now: datetime) -> bool:
+        """Whether a power reading is recent enough to size the discharge limit."""
+        if updated_at is None:
+            return False
+        max_age_s = max(_CAP_READING_MIN_MAX_AGE_S, 3 * self.config.interval_seconds)
+        return (now - updated_at).total_seconds() <= max_age_s
+
+    def _house_load_kw(
+        self,
+        state: SystemState,
+        water_kw: float,
+        ev_kw: float,
+        heaters_readable: bool,
+        now: datetime,
+    ) -> float | None:
+        """Load without heaters and EVs: the lower of this tick's and the previous one.
+
+        The load and heater sensors do not update at the same moment; the minimum
+        covers that lag for one tick. None when this tick's value cannot be trusted.
+        """
+        previous = self._house_load_prev
+        self._house_load_prev = None
+        if (
+            state.load_reading_kw is None
+            or not self._reading_is_fresh(state.load_reading_at, now)
+            or not heaters_readable
+            or not math.isfinite(ev_kw)
+        ):
+            return None
+        house_kw = state.load_reading_kw - water_kw - ev_kw
+        tick_time = time.monotonic()
+        self._house_load_prev = (house_kw, tick_time)
+        if previous is not None and tick_time - previous[1] <= 2 * self.config.interval_seconds:
+            house_kw = min(house_kw, previous[0])
+        return max(0.0, house_kw)
+
+    def _water_block_cause_for(
+        self,
+        slot: SlotPlan,
+        state: SystemState,
+        heater_readings: dict[str, HeaterReading],
+        heaters_readable: bool,
+        house_load_kw: float | None,
+        now: datetime,
+        config: ExecutorConfig,
+        profile: InverterProfile | None,
+    ) -> str | None:
+        """Why heating must block discharge fully; None when the limit can be used."""
+        if state.load_reading_kw is None or not self._reading_is_fresh(state.load_reading_at, now):
+            return "total load unavailable or stale"
+        if not heaters_readable or house_load_kw is None:
+            return "water heater or EV power unavailable"
+
+        planned = {
+            heater_id
+            for heater_id, kw in slot.water_heater_plans.items()
+            if kw > _WATER_ISOLATION_ACTIVE_KW
+        } | {heater_id for heater_id, boost in slot.water_heating_boost.items() if boost}
+        # A schedule without per-device plans does not say which heater runs.
+        if not planned and slot.water_kw > _WATER_ISOLATION_ACTIVE_KW:
+            planned = set(heater_readings)
+            if not planned:
+                return "planned heater has no power sensor"
+        for heater_id in sorted(planned):
+            reading = heater_readings.get(heater_id)
+            if reading is None:
+                return f"planned heater {heater_id} has no power sensor"
+            if not self._reading_is_fresh(reading.updated_at, now):
+                return f"planned heater {heater_id} reading is stale"
+
+        if self.dispatcher is None or not self.dispatcher.discharge_limit_entity():
+            return "inverter cannot limit discharge"
+        if not discharge_cap_command(
+            house_load_kw * 1000.0,
+            config.controller,
+            config.inverter,
+            profile,
+        ):
+            return "house load below the smallest discharge limit"
+        return None
+
+    def _apply_load_reading(
+        self, state: SystemState, entity: str, load_state: dict[str, Any] | None
+    ) -> None:
+        """Set total load from the full sensor state, in its own unit, with its time."""
+        if not load_state:
+            return
+        value = self._safe_float(entity, load_state.get("state"))
+        if value is None:
+            return
+        attributes: dict[str, Any] = load_state.get("attributes") or {}
+        load_kw = normalize_power_for_entity(
+            value, entity, attributes.get("unit_of_measurement"), path_key=LOAD_POWER
+        )
+        if load_kw is None:
+            return
+        state.current_load_kw = load_kw
+        state.load_reading_kw = load_kw
+        state.load_reading_at = reading_timestamp(load_state)
+
     async def _gather_system_state(self) -> SystemState:
         """Gather current system state from Home Assistant."""
         state = SystemState()
@@ -3120,7 +3278,7 @@ class ExecutorEngine:
         if self.config.has_solar:
             reads.append(("pv_power", lambda e=pv_power_entity: ha.get_state_value(e)))
 
-        reads.append(("load_power", lambda e=load_power_entity: ha.get_state_value(e)))
+        reads.append(("load_power", lambda e=load_power_entity: ha.get_state(e)))
 
         import_entity: str | None = None
         export_entity: str | None = None
@@ -3263,9 +3421,7 @@ class ExecutorEngine:
             if pv_w is not None:
                 state.current_pv_kw = pv_w / 1000  # W to kW
 
-            load_w = self._safe_float(load_power_entity, results.get("load_power"))
-            if load_w is not None:
-                state.current_load_kw = load_w / 1000
+            self._apply_load_reading(state, load_power_entity, results.get("load_power"))
 
             imp_w = self._safe_float(import_entity, results.get("grid_import"))
             if imp_w is not None:

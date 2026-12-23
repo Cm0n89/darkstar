@@ -142,6 +142,8 @@ modes:
         value: false
       - entity: "soc_target"
         value: "{{soc_target}}"
+      - entity: "max_discharge_current"
+        value: "{{max_discharge}}"
 
   idle:
     description: "Idle / Hold — block discharge, preserve battery"

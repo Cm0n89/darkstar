@@ -130,6 +130,14 @@ Use **EV Charge** in the dashboard command bar when you want the car charged *no
 *   The request is refused if the car isn't connected, its SoC is unknown, or it is already at the target. Requires `soc_sensor` (and ideally `plug_sensor`) on the charger.
 *   The car's SoC sensor often updates only every few minutes, so the car may end a few percent above the target.
 
+### Water heating and the battery
+While water heats, planned or not, your battery may power the rest of the house but never the heater. Darkstar lowers the inverter's discharge limit to the measured house load on each executor tick, and restores it when heating ends.
+
+*   Discharge is blocked completely instead when the limit cannot be trusted: the house load reading is missing or old, a heater's power sensor is unavailable, a planned heater has no sensor or an old reading, or the limit cannot be written.
+*   It is also blocked completely on inverters where Darkstar cannot set the limit (Fronius), and when the house load is below the smallest limit the inverter accepts (Deye: 15 A).
+*   While an EV charges, discharge stays fully blocked.
+*   A heater without a power sensor cannot be detected when it starts by itself.
+
 ### Water heater phases
 A water heater wired to a single phase (for example a 3 kW heater on L3) loads that phase alone. Set the phases it is wired to on the heater itself: **Settings > Heating**, open the heater and select its phases under **Phases** (`water_heaters[].phases` in `config.yaml`, default `[1, 2, 3]` = spread evenly over three phases).
 

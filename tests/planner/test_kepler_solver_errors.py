@@ -1,13 +1,18 @@
-"""Tests for PlannerError raised by Kepler on solver failure or invalid schedule."""
+"""Tests for PlannerError raised by Kepler on solver failure, and result acceptance."""
 
+import dataclasses
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import pulp
 import pytest
 
 from planner.errors import PlannerError, PlannerErrorCode
+from planner.solver import kepler as kepler_module
 from planner.solver.kepler import KeplerSolver
 from planner.solver.types import KeplerConfig, KeplerInput, KeplerInputSlot
+
+_REAL_SOLVE = kepler_module.solve_with_highs
 
 
 def _make_slots(n: int = 4) -> list[KeplerInputSlot]:
@@ -38,68 +43,81 @@ def _base_config() -> KeplerConfig:
     )
 
 
-def test_solver_infeasible_raises_planner_error():
-    """When the solver returns Infeasible, KeplerSolver raises SOLVER_INFEASIBLE."""
-    import pulp
+def _solve():
+    input_data = KeplerInput(slots=_make_slots(2), initial_soc_kwh=5.0)
+    return KeplerSolver().solve(input_data, _base_config())
 
+
+def _with_stats(**changes):
+    """Run the real solve, then report different statistics."""
+
+    def fake(*args, **kwargs):
+        return dataclasses.replace(_REAL_SOLVE(*args, **kwargs), **changes)
+
+    return patch("planner.solver.kepler.solve_with_highs", side_effect=fake)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (pulp.LpSolveStatus.Infeasible, PlannerErrorCode.SOLVER_INFEASIBLE),
+        (pulp.LpSolveStatus.Undefined, PlannerErrorCode.SOLVER_UNDEFINED),
+        (pulp.LpSolveStatus.NotSolved, PlannerErrorCode.SOLVER_UNDEFINED),
+        (pulp.LpSolveStatus.TimeLimit, PlannerErrorCode.SOLVER_TIMEOUT),
+    ],
+)
+def test_result_without_solution_raises(status, code):
+    stats = pulp.LpSolveStats(status=status, has_solution=False)
+    with (
+        patch("planner.solver.kepler.solve_with_highs", return_value=stats),
+        pytest.raises(PlannerError) as exc,
+    ):
+        _solve()
+    assert exc.value.code == code
+    assert exc.value.details["solver_status"] == status.name
+
+
+def test_time_limit_with_solution_publishes_plan():
+    with _with_stats(status=pulp.LpSolveStatus.TimeLimit):
+        result = _solve()
+    assert result.is_optimal
+    assert result.time_limit_hit is True
+    assert result.status_msg == "TimeLimit"
+    assert len(result.slots) == 2
+
+
+def test_real_infeasible_model_is_reported():
     config = _base_config()
     input_data = KeplerInput(slots=_make_slots(2), initial_soc_kwh=5.0)
+    real_problem = pulp.LpProblem
 
-    # Patch prob.solve so it sets the infeasible status without running the LP
-    solver = KeplerSolver()
-    original_solve = solver.solve
+    def infeasible_problem(*args, **kwargs):
+        prob = real_problem(*args, **kwargs)
+        x = prob.add_variable("never", lowBound=0.0, upBound=1.0)
+        prob += x >= 2.0
+        return prob
 
-    with patch("planner.solver.kepler.pulp.LpProblem.solve") as mock_solve:
-
-        def fake_solve(self_or_cmd, *args, **kwargs):
-            # If called as instance method the first arg is the solver cmd
-            pass
-
-        import pulp as _pulp
-
-        with patch.object(_pulp.LpProblem, "solve") as mock_prob_solve:
-
-            def set_infeasible(solver_cmd=None, **kw):
-                return None  # will be called on prob
-
-            # Instead, directly patch the prob.status after solve
-            with patch(
-                "planner.solver.kepler.pulp.LpStatus",
-                {-1: "Infeasible", 1: "Optimal", 0: "Not Solved", -2: "Undefined"},
-            ):
-                with patch("planner.solver.kepler.pulp.constants.LpStatusInfeasible", -1):
-                    # Patch prob so it returns infeasible
-                    class FakeProb:
-                        status = -1
-
-                        def solve(self, *a, **kw):
-                            pass
-
-                        def __iadd__(self, expr):
-                            return self
-
-                        def writeLP(self, *a):
-                            pass
-
-                        def variables(self):
-                            return []
-
-                        @property
-                        def constraints(self):
-                            return {}
-
-                    with patch("planner.solver.kepler.pulp.LpProblem", return_value=FakeProb()):
-                        with pytest.raises(PlannerError) as exc:
-                            original_solve(input_data, config)
-
+    with (
+        patch("planner.solver.kepler.pulp.LpProblem", side_effect=infeasible_problem),
+        pytest.raises(PlannerError) as exc,
+    ):
+        KeplerSolver().solve(input_data, config)
     assert exc.value.code == PlannerErrorCode.SOLVER_INFEASIBLE
-    assert "solver_status" in exc.value.details
+
+
+def test_unusable_solver_raises_without_fallback():
+    with (
+        patch.object(pulp.HiGHS, "available", return_value=False),
+        patch.object(pulp.HiGHS, "actualSolve", side_effect=pulp.PulpSolverError("no highspy")),
+        pytest.raises(PlannerError) as exc,
+    ):
+        _solve()
+    assert exc.value.code == PlannerErrorCode.SOLVER_UNDEFINED
+    assert "no highspy" in exc.value.details["reason"]
 
 
 def test_invalid_schedule_diagnostics():
     """INVALID_SCHEDULE error carries all four required diagnostic keys."""
-    from planner.errors import PlannerError, PlannerErrorCode
-
     err = PlannerError(
         code=PlannerErrorCode.INVALID_SCHEDULE,
         details={
@@ -114,3 +132,50 @@ def test_invalid_schedule_diagnostics():
     assert "initial_soc_kwh" in err.details
     assert "max_soc_kwh" in err.details
     assert "capacity_kwh" in err.details
+
+
+class TestResultCheck:
+    """An impossible solution is rejected (design D2)."""
+
+    def test_valid_solve_passes(self):
+        assert _solve().is_optimal
+
+    def test_objective_below_bound_is_rejected(self):
+        def fake(*args, **kwargs):
+            stats = _REAL_SOLVE(*args, **kwargs)
+            return dataclasses.replace(stats, best_bound=stats.objective + 1.0)
+
+        with (
+            patch("planner.solver.kepler.solve_with_highs", side_effect=fake),
+            pytest.raises(PlannerError) as exc,
+        ):
+            _solve()
+        assert exc.value.code == PlannerErrorCode.SOLVER_UNDEFINED
+        assert exc.value.details["reason"] == "objective_below_bound"
+
+    def test_objective_within_tolerance_of_bound_passes(self):
+        def fake(*args, **kwargs):
+            stats = _REAL_SOLVE(*args, **kwargs)
+            return dataclasses.replace(stats, best_bound=stats.objective + 0.01)
+
+        with patch("planner.solver.kepler.solve_with_highs", side_effect=fake):
+            assert _solve().is_optimal
+
+    @pytest.mark.parametrize(
+        ("prefix", "reason"), [("import_kwh", "energy_balance"), ("soc_kwh", "soc_step")]
+    )
+    def test_broken_balance_is_rejected(self, prefix, reason):
+        def fake(prob, *args, **kwargs):
+            stats = _REAL_SOLVE(prob, *args, **kwargs)
+            variable = next(v for v in prob.variables() if v.name == f"{prefix}_1")
+            variable.varValue += 0.01
+            return stats
+
+        with (
+            patch("planner.solver.kepler.solve_with_highs", side_effect=fake),
+            pytest.raises(PlannerError) as exc,
+        ):
+            _solve()
+        assert exc.value.code == PlannerErrorCode.SOLVER_UNDEFINED
+        assert exc.value.details["reason"] == reason
+        assert exc.value.details["residual_kwh"] == pytest.approx(0.01)

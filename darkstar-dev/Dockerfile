@@ -17,9 +17,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gnupg \
     jq \
     bash \
-    # GLPK solver for PuLP (Kepler optimizer)
-    glpk-utils \
-    libglpk-dev \
     # Build dependencies for any packages that need compilation
     gcc \
     g++ \

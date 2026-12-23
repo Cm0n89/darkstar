@@ -53,43 +53,29 @@ This document contains ideas, improvements, and tasks that are not yet scheduled
 
 ## 🔧 Improvements
 
-#### [Planner] Upgrade PuLP 3.3.2 → 4.x
+#### [Planner] Investigate Slow Solves for Other Homes
 
-**Goal:** Move the Kepler solver to PuLP 4.x (4.3.1 latest, 4.0 released Sep 2026) with a solver that gives correct plans multi-threaded.
+**Goal:** Find out why some homes still hit the solver time limit with HiGHS, and fix it.
 
-**Notes:** Blocked: do not upgrade with cbcbox CBC (replay below). Stay on 3.3.2 until a solver passes the replay.
-
-- **Breaking API (checked on an installed 4.3.1):** `LpVariable.dicts` (29 uses in `kepler.py`) and direct `LpVariable(...)` (5) are removed → `prob.add_variable_dicts` / `prob.add_variable`. `PULP_CBC_CMD`, `LpStatus` and the `LpStatus*` constants are removed → `COIN_CMD`, `stats = prob.solve(...)`, `LpSolveStatus`. `prob.constraints` became a method. Affected tests: `test_solver_threads`, `test_solver_time_limit`, `test_water_flow_formulation`, `test_kepler_solver_errors`, `test_water_partial_slot_credit`.
-- **No bundled solver:** needs `pulp[cbc]` (cbcbox 2.929, reports "Devel (unstable)") or another extra, plus new core dep `orloge`. Today's bundled CBC is 2.10.3 (2019). New deps need the user's OK.
-- **Time-limit status:** 4.x reports `TimeLimit` (not `Optimal`) with `has_solution=True` and still returns the plan. `kepler.py` only builds a plan when status is `Optimal` (~1303) and raises `SOLVER_TIMEOUT` otherwise, so the port must accept any run that has a solution. Prod: 178 of 624 archived runs (29%) hit the 90 s limit.
-- **Replay 2026-12-09:** 40 prod `plan_archive` runs (all dates, all hours, 15 archived time-limit hits, EV plugged and not), PuLP 3.3.2 vs 4.3.1 + cbcbox, 4 threads each, run one after the other. 28 runs: same cost (3 alternative optima), similar solve times (median 33 s vs 31 s). **12 runs: cbcbox returned a broken plan** (zero grid import, cost e.g. −3464 vs 457) while reporting Optimal/TimeLimit. CBC log: "Postprocessed model is infeasible - possible tolerance issue". On one saved model: CBC 2.10.3 with 4 threads gives the correct result, cbcbox with 1 thread gives it too but takes 86 s, and cbcbox with 4 threads gives a broken plan. The cause is cbcbox, not the port. Data: `~/.cache/pulp-replay/` (`results/comparison.txt`, `kepler_port.diff`). Not checked: determinism, the other 11 on 1 thread, prod core count.
-- **HiGHS replay 2026-12-09** (PuLP 4.3.1 + highspy 1.16.1, `pulp.HiGHS(threads=4, gapRel=0, gapAbs=1e-10)` to match CBC's exact default, same 40 runs): 40/40 correct plans, including the 12 cbcbox broke (correct in 2 passes). Cost: 33 equal, 6 worse by 0.004–0.041% (all time-limit hits), 1 marginally better. But slower in the tail: 7 time-limit hits vs 4, p90 93 s vs 72 s (median 44 s vs 45 s). HiGHS log confirms 4 threads, but CPU time ≈ wall time, so threads gave little speedup. Time-limited HiGHS results vary slightly run to run. Data: `~/.cache/pulp-replay/results/comparison_highs.txt`.
-- **HA add-on:** builds for amd64 and aarch64 on `python:3.12-slim` (Debian, glibc). highspy 1.16.1, pulp 4.3.1 and orloge (pure Python) all have cp312 wheels for both (manylinux and musllinux). highspy adds ~7.6 MB. No compiler needed.
-- **HiGHS default gap replay 2026-12-09** (`mip_rel_gap` 1e-4, thread count confirmed in the HiGHS log; time-limit hits target ≤ 4, p90 target ≤ 72.4 s):
-
-  | | CBC 2.10.3 today | 1 thread | 2 threads | 4 threads |
-  |---|---|---|---|---|
-  | broken/lost plans | 0 | 0 | 0 | 0 |
-  | time-limit hits | 4 | 7 | 5 | 2 |
-  | median | 44.7 s | 42.4 s | 43.1 s | 37.2 s |
-  | p90 | 72.4 s | 92.3 s | 91.8 s | 87.9 s |
-  | worst cost vs CBC | | +0.030% | +0.041% | +0.008% |
-  | CPU/wall | | 0.97 | 1.07 | 1.27 |
-
-  4 threads is best, but no thread count passes p90. Extra threads are barely used (CPU/wall 1.27; HiGHS sees 3 usable cores in CT113). Slow runs: 4 are about 90 s for CBC too (hard problems), and 4 are slow only on HiGHS (80–90 s vs 44–65 s on CBC). Not checked: run-to-run variance (one pass each), per-slot plan equality, prod CPU timing. The water flow-graph model (`eafd3c81`) was already part of every replay.
-- **Next:** HiGHS option tuning (e.g. `mip_heuristic_effort`) on the 10 slow runs at 4 threads; replay all 40 only if it fixes them. Multiple threads are a requirement. Pass gate: no broken or lost plan, cost equal or better, time-limit hits and median solve time no worse. Depends on the solver result check below.
-
-#### [Planner] Reject Broken Solver Results
-
-**Goal:** The planner never uses a plan the solver reports as a success but that is wrong.
-
-**Notes:** Found in the PuLP 4.x replay (2026-12-09): cbcbox CBC returned broken plans in 12 of 40 runs with status Optimal/TimeLimit, and Kepler accepted them. Today Kepler trusts the solver status alone. Add a check after solve: the reported objective must not be below the solver's best bound (minus a small tolerance). Optionally also recompute the cost from the returned plan and check slot energy balances. On failure, treat it as a solver error (keep the previous plan, raise a health alert) instead of publishing. Not checked yet: how to read the best bound from PuLP 3.3.2 / CBC 2.10.3 (4.x exposes `stats.best_bound`). Do this before or together with the PuLP 4.x upgrade.
+**Notes:** Raised 2026-12-23. Plans rebuilt from saved diagnostics bundles (5 homes, 41 solves) with `highs-solver-and-battery-house-cover`: no broken plans, but 11 hit the time limit (17 with the old CBC solver). Worst: a Fronius home with a 10 kWh battery (5 of 10) and a Sungrow home with a 16 kWh battery and no EV (5 of 6). The cause is not known. It is not only the water heater: some of the slow plans have no water heating. One lead: the Fronius home's plan scores are close to 0, so the 0.5% stop means a few öre; try an absolute gap as well (e.g. 1 SEK). The Sungrow home has larger gaps (6-14 SEK) and needs its own look. Method: switch off one model part at a time and compare solve times. Data: `~/.cache/pulp-replay/bundles/`. Inputs were rebuilt, not original. Not tested: slower computers such as a Raspberry Pi.
 
 #### [Planner/Executor] House Load on Battery While the EV Charges
 
 **Goal:** In expensive slots where the EV must charge, let the battery cover the house base load (never the EV), cutting cost and freeing grid room for the EV.
 
-**Notes:** Raised 2026-12-08. Today any live-plugged charger that charges blocks battery discharge completely, for the house too (`kepler.py` ~713-719, "source isolation" in `per-device-ev-scheduling`), because the inverter cannot tell EV from house and any discharge would partly feed the EV. Needs: the planner to allow discharge up to the house load (excluding EV) in EV slots, keeping EV energy ≤ grid import + PV; the executor to cap discharge at measured house load minus measured EV power, re-checked every tick, falling back to the full block when EV power is unknown or stale. Separate from `fuse-protection-points`.
+**Notes:** Raised 2026-12-08. Today any live-plugged charger that charges blocks battery discharge completely, for the house too (`kepler.py` ~713-719, "source isolation" in `per-device-ev-scheduling`), because the inverter cannot tell EV from house and any discharge would partly feed the EV. Needs: the planner to allow discharge up to the house load (excluding EV) in EV slots, keeping EV energy ≤ grid import + PV; the executor to cap discharge at measured house load minus measured EV power, re-checked every tick, falling back to the full block when EV power is unknown or stale. Separate from `fuse-protection-points`. The water heater version (planner rule and executor discharge cap) is built in OpenSpec change `highs-solver-and-battery-house-cover`; reuse its cap here.
+
+#### [Executor] Fronius: Battery Covers House While Water Heats
+
+**Goal:** On Fronius, let the battery cover the house (never the heater) while water heats, as on Deye, Sungrow and generic.
+
+**Notes:** Raised 2026-12-23. Until then Fronius keeps the full discharge block. The integration (callifo/fronius_modbus) lists a "Discharge Limit" storage mode (`profiles/fronius.yaml`, note 9), but the profile only uses Auto, Block Discharging, Charge from Grid and Discharge to Grid. Ask Fronius users on Discord: the exact name and unit of the discharge limit entity, whether the mode still lets PV charge the battery and cover the house, whether the value resets to 0 on mode change (note 3), and the smallest step. Needs a real-hardware test. Depends on `highs-solver-and-battery-house-cover`.
+
+#### [Executor] Deye: Stop Battery Power Reaching the Heater During Manual Actions
+
+**Goal:** Investigate whether manual boost, force heat and force stop on Deye can stop the battery from feeding the water heater, and fix it if so.
+
+**Notes:** Raised 2026-12-23. These actions run idle mode, which on Deye still allows 15 A of discharge (up to about 700 W), and they skip the live-SoC hold that planned and unplanned heating use (`water_hold_soc`, `executor/controller.py`). Force heat also writes SoC target 10, so nothing stops that trickle. Check first: whether the override paths can reuse the live-SoC hold (or the house-load cap), and what force stop should do when no water is heating. `highs-solver-and-battery-house-cover` left this unchanged on purpose (design D7).
 
 #### [Planner/Executor] Setting to Allow Battery Power for EV and Water Heater
 

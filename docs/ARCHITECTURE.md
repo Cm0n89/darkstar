@@ -14,8 +14,9 @@ Darkstar is an intelligent energy management system designed to optimize residen
 Kepler is the decision-making core. It solves an optimization problem to generate the optimal charge/discharge schedule.
 
 **Solver Engine:**
-- **Local/Docker/Add-on**: Uses **CBC (Coin-OR Branch and Cut)** via `PuLP`.
-- **Legacy**: Formerly used GLPK, but it is deprecated due to stability issues with complex Mixed-Integer constraints.
+- **Local/Docker/Add-on**: Uses **HiGHS** (`highspy`) via `PuLP` 4. There is no fallback solver.
+- **Stop criteria**: The solve stops within 0.5% of the best possible plan, or at the time limit (the best plan found so far is then used). The hindsight battery benchmark solves exactly.
+- **Result check**: An impossible result (cheaper than the proven bound, or a broken energy balance or SoC step) is rejected. The previous plan stays and a planner health alert is raised.
 
 ### Objective Function
 The solver minimizes the total cost over the planning horizon (typically 24-48 hours):
@@ -73,18 +74,18 @@ This approach ensures the system is rational: it dumps energy during expensive p
 The water heater is integrated into Kepler as a **deferrable load**, allowing optimal source selection.
 
 ### How It Works
-- `water_heat[t]` binary variable in MILP: is heating ON in slot t?
+- `water_heat[t]` binary variable in MILP: is heating ON in slot t? For the first 12 h of the plan each 15-minute slot is decided on its own; after that, heating is decided per local clock hour. A step also ends where a vacation block, forced heating, ready-by or quota-day boundary falls. PV boost stays per slot.
 - **Constraint**: Must schedule `min_kwh_per_day` (e.g., 6 kWh)
 - **Constraint**: Max gap `max_hours_between_heating` (e.g., 8h)
 - **Constraint**: Min spacing `water_min_spacing_hours` (Hard minimum gap between starts) (Rev K16 Option 4)
 - **Constraint (Soft)**: "Smart Comfort" Sliding Window (Prevents massive blocks without hard limits)
 - **Reliability**: Soft Min kWh constraints (Prevent "Infeasible" crashes if capacity exceeded)
-- Water load added to energy balance → Kepler sources from grid or battery
+- Water load added to energy balance → Kepler sources it from grid or PV. In a heating slot, battery discharge is at most the house load (without heaters and EVs), so the battery never heats water or exports.
 
 ### Source Selection
 Kepler sees the full cost picture and decides:
 - **Grid**: If `import_price` is cheap
-- **Battery**: If `discharge_price + wear_cost < grid_price`
+- **Battery**: For the house load only, never the heater
 - **PV**: If surplus available (free!)
 
 ### Config
@@ -392,7 +393,7 @@ The executor uses a 4-level temperature system for water heater control:
 The Executor includes a dedicated controller for EV charging state management.
 
 **Core Responsibilities:**
-- **Source Isolation**: Actively monitors house battery discharge. If discharge is detected while the EV is charging, the executor can throttle or stop the EV session as a safety backup to the planner.
+- **Source Isolation**: While an EV charges, the executor blocks house battery discharge. While a water heater heats (planned, or detected by its power sensor), it limits discharge to the measured house load, re-checked every tick. It blocks discharge fully when that limit cannot be trusted or applied, or the inverter profile cannot set one. The EV block wins.
 - **Heartbeat Safety**: If the planner fails to provide a new plan within 30 minutes, the executor auto-stops the EV charger for safety.
 - **Re-plan Trigger**: Hooks into the Home Assistant `plug_sensor` to trigger an immediate `PlannerPipeline` run upon connection.
 - **Single on/off decision**: `_charger_should_be_on(slot, charger_id)` is the one predicate used by the surplus/phase-mode step, the load balancer input and the switch/current actuation. It is true for planned power, `ev_keep_on`, or an active manual charge.

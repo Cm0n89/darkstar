@@ -170,10 +170,10 @@ def test_bucket_boundary_inside_remaining_part_credits_only_in_bucket_part() -> 
     problem = captured[0]
     # Daily-minimum rows are the only ones that carry a min-kWh violation variable.
     coefficients = sorted(
-        round(constraint[var], 6)
-        for constraint in problem.constraints.values()
-        if any(v.name.startswith("water_min_kwh_violation") for v in constraint)
-        for var in constraint
+        round(coefficient, 6)
+        for constraint in problem.constraints()
+        if any(v.name.startswith("water_min_kwh_violation") for v, _ in constraint.items())
+        for var, coefficient in constraint.items()
         if var.name == "water_heat_wh_0"
     )
     assert coefficients == [round(POWER_KW * 0.15, 6), round(POWER_KW * 0.25, 6)]

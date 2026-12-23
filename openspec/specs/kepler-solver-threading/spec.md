@@ -5,11 +5,11 @@ Controls how many threads the Kepler CBC solve uses (automatic detection of avai
 ## Requirements
 
 ### Requirement: Automatic solver thread count
-The Kepler CBC solve SHALL use multiple threads by default, equal to the number of CPU cores actually available to the process, with a minimum of 1.
+The Kepler solve SHALL use multiple threads by default, equal to the number of CPU cores actually available to the process, with a minimum of 1.
 
 #### Scenario: Auto with CPU affinity
 - **WHEN** `kepler.solver_threads` is absent or 0 and the process is restricted to 4 cores
-- **THEN** CBC is run with 4 threads
+- **THEN** the solver is run with 4 threads
 
 #### Scenario: Container CPU quota
 - **WHEN** auto mode is active and a cgroup CPU quota allows fewer cores than the affinity set
@@ -24,7 +24,7 @@ The system SHALL accept an optional `kepler.solver_threads` setting; 0 or absent
 
 #### Scenario: Explicit override
 - **WHEN** `kepler.solver_threads` is 2
-- **THEN** CBC is run with 2 threads regardless of available cores
+- **THEN** the solver is run with 2 threads regardless of available cores
 
 #### Scenario: Invalid value at runtime
 - **WHEN** the value is non-numeric, negative or above 64
@@ -35,10 +35,10 @@ The system SHALL accept an optional `kepler.solver_threads` setting; 0 or absent
 - **THEN** the save is rejected with a validation message naming the key
 
 ### Requirement: Thread count is logged
-The system SHALL log the thread count used for each CBC solve.
+The system SHALL log the thread count used for each solve.
 
 #### Scenario: Solve logged
-- **WHEN** a CBC solve starts
+- **WHEN** a solve starts
 - **THEN** the log includes the thread count
 
 ### Requirement: Default solve time limit of 90 seconds
@@ -51,10 +51,3 @@ The default `kepler.solver_time_limit_s` SHALL be 90 seconds, with a valid range
 #### Scenario: Existing user value
 - **WHEN** a user config sets `kepler.solver_time_limit_s` to 60
 - **THEN** 60 seconds is used
-
-### Requirement: GLPK and time-limit detection unchanged
-Solver selection order (GLPK first, CBC fallback) and `time_limit_hit` detection SHALL remain unchanged; only CBC receives the thread setting.
-
-#### Scenario: CBC fallback
-- **WHEN** GLPK is unavailable
-- **THEN** CBC is used with the resolved thread count and time limit

@@ -18,7 +18,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, cast
 
@@ -44,6 +44,8 @@ NUMBER_DOMAINS = ("number", "input_number")
 # Revert detection (inverter-revert-warning-and-executor-health D2): a state change
 # is only attributed to the inverter when the last verified write is at least this old.
 REVERT_MIN_AGE_S = 30.0
+# A raised water heating discharge limit waits this long after the last write.
+CAP_RAISE_MIN_INTERVAL_S = 300.0
 _NO_STATE_VALUES = frozenset({"", "unavailable", "unknown", "none"})
 # States of an entity whose device or integration is down: writes are skipped.
 _UNAVAILABLE_STATES = frozenset({"unavailable", "unknown"})
@@ -747,6 +749,68 @@ class ActionDispatcher:
         )
         self._revert_events.append(RevertEvent(entity_id, str(commanded), str(previous_value)))
 
+    def discharge_limit_entity(self) -> str | None:
+        """Entity ID a discharge limit can be written to; None if it cannot be."""
+        key = self.profile.discharge_limit_entity() if self.profile else None
+        return self._resolve_entity_id(key) if key else None
+
+    def _damp_cap_rise(
+        self, entity_id: str, previous: Any, new: float, decision: ControllerDecision
+    ) -> bool:
+        """Whether a raised discharge limit must wait (register wear).
+
+        A lower limit is always written at once. A higher one only when it is at
+        least the profile's write threshold above the current value and
+        ``CAP_RAISE_MIN_INTERVAL_S`` have passed since the last limit write.
+        """
+        current = _finite_float(previous)
+        if current is None or new <= current or not self.profile:
+            return False
+        behavior = self.profile.behavior
+        threshold = (
+            behavior.write_threshold_w
+            if decision.control_unit == "W"
+            else behavior.write_threshold_a
+        )
+        written_at = self._last_write_at.get(entity_id)
+        recent = written_at is not None and time.monotonic() - written_at < CAP_RAISE_MIN_INTERVAL_S
+        return recent or new - current < threshold
+
+    async def _apply_discharge_cap(
+        self, decision: ControllerDecision, actions: list[ModeAction], cap: float
+    ) -> tuple[ActionResult, list[ModeAction], bool]:
+        """Write the discharge limit before anything else in the mode.
+
+        Returns ``(result, remaining_actions, applied)``. Not applied means the
+        inverter must not be allowed to discharge this tick.
+        """
+        key = self.profile.discharge_limit_entity() if self.profile else None
+        limit = next(
+            (a for a in actions if a.entity == key and a.value == "{{max_discharge}}"), None
+        )
+        if limit is None:
+            return (
+                ActionResult(
+                    action_type="discharge_limit",
+                    success=False,
+                    message="Profile cannot limit discharge",
+                    requested_mode=decision.mode_intent,
+                    applied_mode=decision.mode_intent,
+                ),
+                actions,
+                False,
+            )
+        result = await self._execute_action(limit, decision, decision.mode_intent, cap=cap)
+        remaining = [a for a in actions if a is not limit]
+        read_back = _finite_float(result.verified_value)
+        if result.success and read_back is not None and read_back > cap + 0.01:
+            result = replace(
+                result,
+                success=False,
+                message=f"Limit still reads {read_back:g}, above {cap:g}",
+            )
+        return result, remaining, result.success
+
     def last_write_at(self, entity_id: str) -> float | None:
         """Monotonic time of the last successful write to `entity_id`."""
         return self._last_write_at.get(entity_id)
@@ -1038,9 +1102,38 @@ class ActionDispatcher:
         )
 
         results: list[ActionResult] = []
+        actions = list(mode_def.actions)
+        requested_intent = mode_intent
 
-        for action in mode_def.actions:
+        cap = decision.discharge_cap
+        if cap is not None and mode_intent == "self_consumption":
+            limit_result, actions, applied = await self._apply_discharge_cap(decision, actions, cap)
+            results.append(limit_result)
+            if applied:
+                # The limit actually on the inverter (a damped rise keeps the old one).
+                effective = _finite_float(limit_result.new_value)
+                if effective is not None:
+                    decision.discharge_value = decision.max_discharge = effective
+            else:
+                mode_intent = decision.mode_intent = "idle"
+                decision.discharge_value = 0.0
+                if decision.cap_fallback_soc_target is not None:
+                    decision.soc_target = decision.cap_fallback_soc_target
+                decision.reason = (
+                    f"{decision.reason} | Discharge limit not applied, blocking battery discharge"
+                )
+                logger.warning(
+                    "Discharge limit %s not applied (%s) - blocking battery discharge",
+                    cap,
+                    limit_result.message,
+                )
+                mode_def = self.profile.get_mode(mode_intent)
+                actions = list(mode_def.actions)
+                limit_result.applied_mode = mode_intent
+
+        for action in actions:
             result = await self._execute_action(action, decision, mode_intent)
+            result.requested_mode = requested_intent
             results.append(result)
 
             if action.settle_ms and action.settle_ms > 0:
@@ -1070,8 +1163,14 @@ class ActionDispatcher:
         action: ModeAction,
         decision: ControllerDecision,
         mode_intent: str,
+        *,
+        cap: float | None = None,
     ) -> ActionResult:
-        """Execute a single mode action."""
+        """Execute a single mode action.
+
+        With ``cap`` the action is the water heating discharge limit: it fails
+        rather than write more than ``cap``, and a raise is damped.
+        """
         start_time = time.time()
 
         if not self.profile:
@@ -1132,6 +1231,34 @@ class ActionDispatcher:
             )
             if clamp_note:
                 clamp_suffix = f" (requested {requested_value}, clamped: {clamp_note})"
+
+        if cap is not None:
+            limit_value = _finite_float(resolved_value)
+            if limit_value is None or limit_value > cap + 0.01:
+                return ActionResult(
+                    action_type=action.entity,
+                    success=False,
+                    message=f"Cannot write at most {cap:g}{clamp_suffix}",
+                    previous_value=previous_value,
+                    new_value=resolved_value,
+                    entity_id=entity_id,
+                    requested_mode=mode_intent,
+                    applied_mode=mode_intent,
+                    duration_ms=int((time.time() - start_time) * 1000),
+                )
+            if self._damp_cap_rise(entity_id, previous_value, limit_value, decision):
+                return ActionResult(
+                    action_type=action.entity,
+                    success=True,
+                    message=f"Limit rise held ({previous_value} → {resolved_value}){clamp_suffix}",
+                    previous_value=previous_value,
+                    new_value=previous_value,
+                    entity_id=entity_id,
+                    skipped=True,
+                    requested_mode=mode_intent,
+                    applied_mode=mode_intent,
+                    duration_ms=int((time.time() - start_time) * 1000),
+                )
 
         if self._values_match(previous_value, resolved_value):
             if track_revert:

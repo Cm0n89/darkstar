@@ -143,6 +143,7 @@ behavior:
   control_unit: "W"              # "A" (Amps) or "W" (Watts)
   min_charge_a: 1.0             # Minimum charge command (Amps mode)
   min_charge_w: 10.0            # Minimum charge command (Watts mode)
+  min_discharge_a: 0            # Smallest usable discharge limit (Amps mode); 0 = no floor
   round_step_a: 1.0             # Rounding step for charge/discharge (Amps)
   round_step_w: 100.0           # Rounding step for charge/discharge (Watts)
   grid_charge_round_step_w: null  # Optional: different rounding for grid charge

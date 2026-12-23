@@ -1,4 +1,10 @@
+from __future__ import annotations
+
 from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 
 class LoadType(Enum):
@@ -34,6 +40,8 @@ class DeferrableLoad:
         self.type = load_type
         self.nominal_power_kw = nominal_power_kw
         self.current_power_kw = 0.0
+        # When HA last received the reading behind current_power_kw (None if unknown).
+        self.power_updated_at: datetime | None = None
         self.is_healthy = True
         self.disabled_reason = disabled_reason
 

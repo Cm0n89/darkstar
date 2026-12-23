@@ -167,6 +167,7 @@ def test_each_heater_uses_its_own_gap_deadband():
     slots = _day_slots(cheap_hours={0})
     config = _config(max_gap_hours=1.0, gap_penalty_sek=1000.0)
     config.defer_up_to_hours = 0.0
+    config.solver_gap_rel = 0.0  # exact slot counts: no optimality gap
     config.water_heaters = [
         WaterHeaterInput("long_gap", 1.0, 1.0, 28.0, 0.0),
         WaterHeaterInput("short_gap", 1.0, 1.0, 8.0, 0.0),
@@ -182,13 +183,17 @@ def test_each_heater_uses_its_own_gap_deadband():
         if slot.water_heater_results.get("short_gap", 0) > 0
     ]
     assert len(long_slots) == 2
-    assert len(short_slots) == 2
+    # Heating 12 h or more into the plan moves in whole hours (two slots here),
+    # so the short deadband takes one early slot and one full hour.
+    assert len(short_slots) == 3
+    assert short_slots[1] + 1 == short_slots[2]
 
     def observed_max_gap(indices: list[int]) -> float:
-        return max(indices[0] * 0.5, (indices[-1] - indices[0]) * 0.5, (47 - indices[-1]) * 0.5)
+        edges = [-1, *indices, len(result.slots)]
+        return max((b - a - 1) * 0.5 for a, b in zip(edges, edges[1:], strict=False))
 
     assert observed_max_gap(long_slots) > 8.5
-    assert observed_max_gap(short_slots) <= 8.5
+    assert observed_max_gap(short_slots) <= 8.0
 
 
 def test_completed_daily_quota_can_still_receive_comfort_top_up():

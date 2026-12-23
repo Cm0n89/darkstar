@@ -6,13 +6,16 @@ Migrated from backend/kepler/solver.py during Rev K13 modularization.
 """
 
 import logging
+import math
+import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, cast
 
-import pulp  # type: ignore[import,no-redef]
+import highspy  # type: ignore[import-untyped]
+import pulp
 import pytz
 
 from backend.core.water_heating import water_quota_window
@@ -23,6 +26,7 @@ from .types import (
     EVChargerInput,
     KeplerConfig,
     KeplerInput,
+    KeplerInputSlot,
     KeplerResult,
     KeplerResultSlot,
     WaterHeaterInput,
@@ -44,6 +48,16 @@ def is_time_limit_hit(solve_duration_s: float, time_limit_s: float) -> bool:
 
 
 EV_SHORTFALL_PENALTY_DEFAULT = 50.0  # SEK/kWh — soft target-by-time penalty
+
+# Heater on/off is decided per slot this long after the plan start, then per
+# local wall-clock hour.
+HOURLY_HEATER_STEPS_AFTER = timedelta(hours=12)
+
+# Result check: an objective this far below the proven bound (absolute SEK or
+# relative), or a balance/SoC residual above this, means the solution is not real.
+BOUND_TOLERANCE_ABS_SEK = 0.05
+BOUND_TOLERANCE_REL = 1e-4
+RESIDUAL_TOLERANCE_KWH = 1e-3
 
 # Below-minimum recovery window (min-soc-floor-tracking D4/D5): an initial SoC at
 # most MIN_SOC_RECOVERY_MAX_DEFICIT_PERCENT points below min_soc becomes the lower
@@ -148,21 +162,106 @@ def add_water_source_isolation(
     water_boost: dict[str, dict[int, Any]],
     t: int,
     max_discharge_kwh: float,
-    water_plus_ev_kwh: Any | None,
+    house_load_kwh: float,
+    water_plus_ev_kwh: Any,
     grid_and_pv_kwh: Any,
 ) -> None:
-    """Block battery discharge in any slot where a heater heats (normal or boost).
+    """Keep heaters off the battery while it may still cover the house load.
 
-    Reuses the per-heater binaries, so the per-heater form implies "any heater
-    heats". ``water_plus_ev_kwh`` (None without EV chargers) is the combined water
-    and EV energy of the slot, limited to grid import plus PV like the EV alone.
+    In every slot where a heater heats (normal or boost) discharge is at most
+    the house load, which also rules out battery export, and water plus EV
+    energy share the grid-and-PV source limit. Reuses the per-heater binaries,
+    so no new variables; no limit row when the house load already is at or above
+    the maximum discharge.
     """
-    for heater_id, heat in water_heat.items():
-        prob += discharge_t <= (1 - heat[t]) * max_discharge_kwh
-        if heater_id in water_boost:
-            prob += discharge_t <= (1 - water_boost[heater_id][t]) * max_discharge_kwh
-    if water_heat and water_plus_ev_kwh is not None:
-        prob += water_plus_ev_kwh <= grid_and_pv_kwh
+    if not water_heat:
+        return
+    house_cap_kwh = max(0.0, min(house_load_kwh, max_discharge_kwh))
+    if house_cap_kwh < max_discharge_kwh:
+        for heater_id, heat in water_heat.items():
+            step = max_discharge_kwh - house_cap_kwh
+            prob += discharge_t <= max_discharge_kwh - step * heat[t]
+            if heater_id in water_boost:
+                prob += discharge_t <= max_discharge_kwh - step * water_boost[heater_id][t]
+    prob += water_plus_ev_kwh <= grid_and_pv_kwh
+
+
+def hourly_tied_slots(
+    slots: list[KeplerInputSlot],
+    heater: WaterHeaterInput,
+    slot_quota_days: dict[int, tuple[Any, ...]],
+    local_timezone: tzinfo,
+) -> list[int]:
+    """Slot indices whose heat decision equals the previous slot's (design D4).
+
+    Applies from ``HOURLY_HEATER_STEPS_AFTER`` on: slots share a decision when
+    they fall in the same local wall-clock hour (the repeated autumn hour has two
+    UTC offsets, so it is two steps), the same quota day(s) and have the same
+    blocked, forced-on and ready-by membership.
+    """
+    if not slots:
+        return []
+    blocked = set(heater.blocked_slots or ())
+    forced = set(heater.force_on_slots or ()) - blocked
+    ready = set(heater.ready_slots or ())
+
+    def local(moment: datetime) -> datetime:
+        if moment.tzinfo is None:
+            return cast("Any", local_timezone).localize(moment)
+        return moment.astimezone(local_timezone)
+
+    mark = local(slots[0].start_time) + HOURLY_HEATER_STEPS_AFTER
+    tied: list[int] = []
+    previous: tuple[Any, ...] | None = None
+    for t, slot in enumerate(slots):
+        start = local(slot.start_time)
+        if start < mark:
+            continue
+        key = (
+            start.date(),
+            start.hour,
+            start.utcoffset(),
+            slot_quota_days.get(t),
+            t in blocked,
+            t in forced,
+            t in ready,
+        )
+        if key == previous:
+            tied.append(t)
+        previous = key
+    return tied
+
+
+def find_impossible_result(
+    stats: Any,
+    balances: list[tuple[Any, Any]],
+    soc_steps: list[tuple[Any, Any]],
+) -> dict[str, Any] | None:
+    """Return why a solver solution cannot be real, or None when it holds.
+
+    ``balances`` and ``soc_steps`` are the (left, right) expressions of each
+    slot's energy balance and battery SoC step, evaluated at the solution.
+    """
+    bound = stats.best_bound
+    objective = stats.objective
+    if bound is not None and objective is not None and not math.isnan(bound):
+        tolerance = max(BOUND_TOLERANCE_ABS_SEK, BOUND_TOLERANCE_REL * abs(objective))
+        if objective < bound - tolerance:
+            return {
+                "reason": "objective_below_bound",
+                "objective": float(objective),
+                "best_bound": float(bound),
+            }
+    for reason, rows in (("energy_balance", balances), ("soc_step", soc_steps)):
+        for t, (left, right) in enumerate(rows):
+            left_kwh = pulp.value(left)
+            right_kwh = pulp.value(right)
+            if left_kwh is None or right_kwh is None:
+                return {"reason": reason, "slot": t, "residual_kwh": None}
+            residual = abs(float(left_kwh) - float(right_kwh))
+            if not residual <= RESIDUAL_TOLERANCE_KWH:
+                return {"reason": reason, "slot": t, "residual_kwh": residual}
+    return None
 
 
 def build_water_flow(
@@ -236,7 +335,7 @@ def build_water_flow(
     incoming: dict[tuple[Any, ...], list[Any]] = {}
     outgoing: dict[tuple[Any, ...], list[Any]] = {}
     for i, arc in enumerate(arcs):
-        var = pulp.LpVariable(f"flow_{name}_{i}", lowBound=0.0, upBound=1.0)
+        var = prob.add_variable(f"flow_{name}_{i}", lowBound=0.0, upBound=1.0)
         flow_vars[arc] = var
         outgoing.setdefault(arc[0], []).append(var)
         incoming.setdefault(arc[1], []).append(var)
@@ -256,6 +355,26 @@ def build_water_flow(
         start_flows[arc[1][1]].append(flow_vars[arc])
     cost_terms = [(flow_vars[arc], cost) for arc, cost in arcs.items() if cost > 0]
     return cost_terms, start_flows
+
+
+def solve_with_highs(prob: Any, time_limit_s: int, threads: int, gap_rel: float) -> Any:
+    """Solve ``prob`` with HiGHS and return PuLP's solve statistics.
+
+    Raises PlannerError when HiGHS cannot be used; there is no fallback solver.
+    """
+    try:
+        # HiGHS keeps one thread pool per calling thread, fixed at its first
+        # solve: without a reset a changed thread count makes every later solve
+        # on that thread end unsolved.
+        highspy.Highs.resetGlobalScheduler(True)
+        return prob.solve(
+            pulp.HiGHS(msg=False, timeLimit=time_limit_s, threads=threads, gapRel=gap_rel)
+        )
+    except pulp.PulpSolverError as exc:
+        raise PlannerError(
+            code=PlannerErrorCode.SOLVER_UNDEFINED,
+            details={"solver_status": "error", "reason": str(exc)},
+        ) from exc
 
 
 class KeplerSolver:
@@ -318,16 +437,20 @@ class KeplerSolver:
 
         # Problem Definition
         prob: Any = pulp.LpProblem("KeplerSchedule", pulp.LpMinimize)
+        # Bound once: `prob += ...` rebinds `prob`, and creating variables through
+        # it in those loops makes pyright's flow analysis give up (all Unknown).
+        add_variable: Any = prob.add_variable
+        add_variables: Any = prob.add_variable_dicts
 
         # Variables (all in kWh per slot)
-        charge: dict[int, Any] = pulp.LpVariable.dicts("charge_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
-        discharge: dict[int, Any] = pulp.LpVariable.dicts("discharge_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
-        grid_import: dict[int, Any] = pulp.LpVariable.dicts("import_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
-        grid_export: dict[int, Any] = pulp.LpVariable.dicts("export_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
-        curtailment: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+        charge: dict[int, Any] = add_variables("charge_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
+        discharge: dict[int, Any] = add_variables("discharge_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
+        grid_import: dict[int, Any] = add_variables("import_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
+        grid_export: dict[int, Any] = add_variables("export_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
+        curtailment: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
             "curtailment_kwh", range(T), lowBound=0.0
         )
-        load_shedding: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+        load_shedding: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
             "load_shedding_kwh", range(T), lowBound=0.0
         )
 
@@ -349,11 +472,11 @@ class KeplerSolver:
             for heater in water_heaters:
                 d = heater.id
                 safe_d = d.replace("-", "_").replace(".", "_")
-                water_heat[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+                water_heat[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                     f"water_heat_{safe_d}", range(T), cat="Binary"
                 )
                 if boost_enabled:
-                    water_boost[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+                    water_boost[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                         f"water_boost_{safe_d}", range(T), cat="Binary"
                     )
 
@@ -408,19 +531,19 @@ class KeplerSolver:
             else:
                 logger.info("EV %s: no explicit deadline, using end of horizon", d)
 
-            ev_charge[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            ev_charge[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                 f"ev_charge_{safe_d}", range(T), cat="Binary"
             )
-            ev_energy[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            ev_energy[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                 f"ev_energy_{safe_d}_kwh", range(T), lowBound=0.0
             )
             if charger.required_kwh is not None and effective_deadline is not None:
-                ev_shortfall[d] = pulp.LpVariable(f"ev_shortfall_{safe_d}_kwh", lowBound=0.0)
+                ev_shortfall[d] = add_variable(f"ev_shortfall_{safe_d}_kwh", lowBound=0.0)
 
         # any_ev_charging[t]: auxiliary binary - 1 if ANY live-plugged charger is active in slot t
         any_ev_charging: dict[int, Any]
         if ev_block_discharge:
-            any_ev_charging = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            any_ev_charging = add_variables(  # type: ignore[reportUnknownMemberType]
                 "any_ev_charging", range(T), cat="Binary"
             )
         else:
@@ -437,25 +560,25 @@ class KeplerSolver:
             min_soc_kwh = min(min_soc_kwh, *ends)
             max_soc_kwh = max(max_soc_kwh, *ends)
 
-        soc: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+        soc: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
             "soc_kwh", range(T + 1), lowBound=0.0, upBound=config.capacity_kwh
         )
 
         # Slack variables
-        soc_violation: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+        soc_violation: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
             "soc_violation_kwh", range(T + 1), lowBound=0.0
         )
-        soc_overshoot: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+        soc_overshoot: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
             "soc_overshoot_kwh", range(T + 1), lowBound=0.0
         )
-        target_under_violation: Any = pulp.LpVariable(
+        target_under_violation: Any = add_variable(
             "target_under_violation_kwh", lowBound=0.0
         )  # Penalty for being BELOW target at end of horizon
-        import_breach: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+        import_breach: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
             "import_breach_kwh", range(T), lowBound=0.0
         )
-        ramp_up: dict[int, Any] = pulp.LpVariable.dicts("ramp_up_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
-        ramp_down: dict[int, Any] = pulp.LpVariable.dicts("ramp_down_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
+        ramp_up: dict[int, Any] = add_variables("ramp_up_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
+        ramp_down: dict[int, Any] = add_variables("ramp_down_kwh", range(T), lowBound=0.0)  # type: ignore[reportUnknownMemberType]
 
         # Export floor SoC constraint (gated on enable_export and export_floor_soc_percent)
         export_floor_active = config.enable_export and config.export_floor_soc_percent is not None
@@ -465,10 +588,10 @@ class KeplerSolver:
         if export_floor_active:
             assert config.export_floor_soc_percent is not None
             export_floor_kwh = config.capacity_kwh * config.export_floor_soc_percent / 100.0
-            is_exporting = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            is_exporting = add_variables(  # type: ignore[reportUnknownMemberType]
                 "is_exporting", range(T), cat="Binary"
             )
-            export_floor_violation = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            export_floor_violation = add_variables(  # type: ignore[reportUnknownMemberType]
                 "export_floor_violation_kwh", range(T), lowBound=0.0
             )
         else:
@@ -482,13 +605,13 @@ class KeplerSolver:
         if pv_routing_active:
             pv_to_battery = cast(
                 "dict[int, Any]",
-                pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+                add_variables(  # type: ignore[reportUnknownMemberType]
                     "pv_to_battery_kwh", range(T), lowBound=0.0
                 ),
             )
             pv_to_ac = cast(
                 "dict[int, Any]",
-                pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+                add_variables(  # type: ignore[reportUnknownMemberType]
                     "pv_to_ac_kwh", range(T), lowBound=0.0
                 ),
             )
@@ -503,7 +626,7 @@ class KeplerSolver:
                 safe_d = d.replace("-", "_").replace(".", "_")
                 water_flow[d] = plan_water_flow(heater, config, avg_slot_hours)
                 if water_flow[d].window_overshoot:
-                    block_overshoot[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+                    block_overshoot[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                         f"block_overshoot_{safe_d}", range(T), lowBound=0.0
                     )
 
@@ -513,7 +636,7 @@ class KeplerSolver:
             for heater in water_heaters:
                 d = heater.id
                 safe_d = d.replace("-", "_").replace(".", "_")
-                water_min_kwh_violation[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+                water_min_kwh_violation[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                     f"water_min_kwh_violation_{safe_d}", range(100), lowBound=0.0
                 )
         # Per-device soft ready-by shortfall (vacation preheat before the return)
@@ -522,7 +645,7 @@ class KeplerSolver:
             for heater in water_heaters:
                 if heater.ready_slots and heater.ready_kwh > 0:
                     safe_d = heater.id.replace("-", "_").replace(".", "_")
-                    water_ready_shortfall[heater.id] = pulp.LpVariable(
+                    water_ready_shortfall[heater.id] = add_variable(
                         f"water_ready_shortfall_{safe_d}", lowBound=0.0
                     )
 
@@ -587,7 +710,7 @@ class KeplerSolver:
         any_sink_active = boost_enabled or custom_entity_enabled or ev_surplus_enabled
         soc_above_threshold: dict[int, Any]
         if any_sink_active:
-            soc_above_threshold = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            soc_above_threshold = add_variables(  # type: ignore[reportUnknownMemberType]
                 "soc_above_threshold", range(T), cat="Binary"
             )
         else:
@@ -595,7 +718,7 @@ class KeplerSolver:
 
         custom_entity_active: dict[str, dict[int, Any]] = {}
         for rank_str, _entry in custom_entity_items:
-            custom_entity_active[rank_str] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            custom_entity_active[rank_str] = add_variables(  # type: ignore[reportUnknownMemberType]
                 f"custom_entity_active_{rank_str}", range(T), cat="Binary"
             )
 
@@ -605,12 +728,12 @@ class KeplerSolver:
         total_cost: list[Any] = []
         for charger_id, charger, _reward in ev_surplus_items:
             safe_id = charger_id.replace("-", "_").replace(".", "_")
-            ev_surplus_kw[charger_id] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            ev_surplus_kw[charger_id] = add_variables(  # type: ignore[reportUnknownMemberType]
                 f"ev_surplus_kw_{safe_id}", range(T), lowBound=0.0, upBound=charger.max_power_kw
             )
             # Surplus charging on/off, so it pays the charging overhead and
             # start loss like scheduled charging (ev-charging-losses D2).
-            ev_surplus_on[charger_id] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            ev_surplus_on[charger_id] = add_variables(  # type: ignore[reportUnknownMemberType]
                 f"ev_surplus_on_{safe_id}", range(T), cat="Binary"
             )
 
@@ -628,7 +751,7 @@ class KeplerSolver:
                 continue
             d = charger.id
             safe_d = d.replace("-", "_").replace(".", "_")
-            ev_start[d] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            ev_start[d] = add_variables(  # type: ignore[reportUnknownMemberType]
                 f"ev_start_{safe_d}", range(T), lowBound=0.0, upBound=1.0
             )
             for t in range(T):
@@ -653,6 +776,15 @@ class KeplerSolver:
         # Above the highest water reliability penalty, below LOAD_SHEDDING_PENALTY.
         PHASE_OVERLOAD_PENALTY = 1000.0
         IMPORT_BREACH_PENALTY = 5000.0
+
+        # (demand, supply) and (SoC, previous SoC + flows) per slot, for the
+        # result check after the solve.
+        balances: list[tuple[Any, Any]] = []
+        soc_steps: list[tuple[Any, Any]] = []
+        # Slots with a forced-on heater; blocking wins over forcing.
+        forced_water_slots: set[int] = set()
+        for w in water_heaters:
+            forced_water_slots |= set(w.force_on_slots or ()) - set(w.blocked_slots or ())
 
         for t in range(T):
             s: Any = slots[t]
@@ -758,8 +890,10 @@ class KeplerSolver:
                 pulp.lpSum(ev_energy[d][t] for d in ev_energy) if ev_any_enabled else 0.0
             )
 
-            # Water heating never runs on battery, and water plus EV energy share
-            # the grid-and-PV source limit (no new variables).
+            # A heater never runs on battery: in heating slots discharge is at most
+            # the house load, and water plus EV energy share the grid-and-PV source
+            # limit (no new variables). A forced-on heater may exceed it through
+            # penalised load shedding, so the model stays feasible.
             add_water_source_isolation(
                 prob,
                 discharge[t],
@@ -767,8 +901,12 @@ class KeplerSolver:
                 water_boost,
                 t,
                 config.max_discharge_power_kw * h,
-                water_load_kwh + total_ev_energy_t if ev_any_enabled else None,
-                grid_import[t] + s.pv_kwh + 1e-6,
+                s.load_kwh,
+                water_load_kwh + total_ev_energy_t,
+                grid_import[t]
+                + s.pv_kwh
+                + (load_shedding[t] if t in forced_water_slots else 0.0)
+                + 1e-6,
             )
 
             # Energy Balance Constraint (water, EV, custom entity, and EV surplus loads
@@ -811,7 +949,7 @@ class KeplerSolver:
 
                 if sink_terms:
                     prob += pulp.lpSum(sink_terms) + charge[t] <= net_excess_kwh
-            prob += (
+            demand_kwh: Any = (
                 s.load_kwh
                 + water_load_kwh
                 + total_ev_energy_t
@@ -820,8 +958,10 @@ class KeplerSolver:
                 + charge[t]
                 + grid_export[t]
                 + curtailment[t]
-                == s.pv_kwh + discharge[t] + grid_import[t] + load_shedding[t]
             )
+            supply_kwh: Any = s.pv_kwh + discharge[t] + grid_import[t] + load_shedding[t]
+            prob += demand_kwh == supply_kwh
+            balances.append((demand_kwh, supply_kwh))
 
             # Per-device mid-block locking (task 2.8)
             if water_enabled:
@@ -839,9 +979,14 @@ class KeplerSolver:
                                 prob += water_heat[d][t_idx] == 1
 
             # Battery Dynamics Constraint
-            prob += soc[t + 1] == soc[t] + charge[t] * config.charge_efficiency - discharge[t] / (
-                config.discharge_efficiency if config.discharge_efficiency > 0 else 1.0
+            next_soc_kwh: Any = (
+                soc[t]
+                + charge[t] * config.charge_efficiency
+                - discharge[t]
+                / (config.discharge_efficiency if config.discharge_efficiency > 0 else 1.0)
             )
+            prob += soc[t + 1] == next_soc_kwh
+            soc_steps.append((soc[t + 1], next_soc_kwh))
 
             # Power Limits
             max_chg_kwh: float = config.max_charge_power_kw * h
@@ -937,7 +1082,7 @@ class KeplerSolver:
                         if forced_heater_in_slot or (
                             row_kind == "house" and s.load_kwh / 3.0 > row_limit_kw * h
                         ):
-                            row_slack = pulp.LpVariable(  # type: ignore[reportUnknownMemberType]
+                            row_slack = add_variable(  # type: ignore[reportUnknownMemberType]
                                 f"{row_kind}_slack_{t}_{line}", lowBound=0.0
                             )
                             phase_slack.append(row_slack)
@@ -1110,7 +1255,7 @@ class KeplerSolver:
             safe_d = d.replace("-", "_").replace(".", "_")
             deferred_vars: list[Any] = []
             for k, (tier_price, tier_cap) in enumerate(charger.deferral_tiers):
-                var = pulp.LpVariable(
+                var = add_variable(
                     f"ev_deferred_{safe_d}_{k}", lowBound=0.0, upBound=max(0.0, tier_cap)
                 )
                 deferred_vars.append(var)
@@ -1158,6 +1303,10 @@ class KeplerSolver:
                     slots_by_day[bucket_start.date()].append((t, hours))
                     cursor = segment_end
             sorted_days = sorted(slots_by_day.keys())
+            slot_quota_days: dict[int, tuple[Any, ...]] = defaultdict(tuple)
+            for day in sorted_days:
+                for t, _ in slots_by_day[day]:
+                    slot_quota_days[t] = (*slot_quota_days[t], day)
 
             for heater in water_heaters:
                 d = heater.id
@@ -1210,19 +1359,28 @@ class KeplerSolver:
 
                 # Constraints 3-4: start penalty, hard spacing and gap-comfort deadband
                 # as an exact arc-flow graph over water_heat (see build_water_flow).
+                start_flows: dict[int, list[Any]] = {}
                 if water_flow[d].needs_flow:
-                    flow_costs.extend(
-                        build_water_flow(
-                            prob,
-                            d.replace("-", "_").replace(".", "_"),
-                            water_heat[d],
-                            slot_hours,
-                            water_flow[d],
-                            config.water_gap_penalty_sek,
-                            heater.max_hours_between_heating,
-                            config.water_block_penalty_sek,
-                        )[0]
+                    costs, start_flows = build_water_flow(
+                        prob,
+                        d.replace("-", "_").replace(".", "_"),
+                        water_heat[d],
+                        slot_hours,
+                        water_flow[d],
+                        config.water_gap_penalty_sek,
+                        heater.max_hours_between_heating,
+                        config.water_block_penalty_sek,
                     )
+                    flow_costs.extend(costs)
+
+                # Constraint 5: heater steps are hourly after 12 h. Boost stays per
+                # slot: it is only free in excess-PV slots.
+                for t in hourly_tied_slots(slots, heater, slot_quota_days, local_timezone):
+                    # As a difference: PuLP 4 compares two variables by identity, so
+                    # `a == b` would be a bool, not a constraint.
+                    prob += water_heat[d][t] - water_heat[d][t - 1] == 0
+                    for start_flow in start_flows.get(t, []):
+                        start_flow.upBound = 0
 
         # Terminal SoC Target (BIDIRECTIONAL soft constraint)
         # - min_soc violation: near-hard penalty (1000 SEK/kWh) below the per-state
@@ -1277,7 +1435,7 @@ class KeplerSolver:
         if benchmark is not None:
             # Hard physics only: no slacks, no curtailment, end at the actual stock.
             prob += soc[T] == benchmark.terminal_soc_kwh
-            battery_charging: dict[int, Any] = pulp.LpVariable.dicts(  # type: ignore[reportUnknownMemberType]
+            battery_charging: dict[int, Any] = add_variables(  # type: ignore[reportUnknownMemberType]
                 "battery_charging", range(T), cat="Binary"
             )
             for t in range(T):
@@ -1297,31 +1455,18 @@ class KeplerSolver:
                 prob += soc_violation[t] == 0
                 prob += soc_overshoot[t] == 0
 
-        # Solve using GLPK (available in Alpine) or CBC as fallback
-        import time
-
-        build_start: float = time.time()
-        # Solver setup is fast, but let's track the overhead of calling the solver command
-        # Note: pulp.LpProblem construction happened above, so 'build_time' here is mostly
-        # just the overhead of writing the LP file in prob.solve()
-
         time_limit_s: int = config.solver_time_limit_s
-        try:
-            # Try GLPK first (installed in Alpine Docker image) with timeout
-            solver_cmd: Any = pulp.GLPK_CMD(msg=False, timeLimit=time_limit_s)
-            prob.solve(solver_cmd)  # type: ignore[reportUnknownMemberType]
-        except Exception:
-            # Fall back to CBC if GLPK not available, also with timeout
-            threads: int = max(1, config.solver_threads)
-            logger.info("CBC solve: %d thread(s), time limit %ds", threads, time_limit_s)
-            solver_cmd: Any = pulp.PULP_CBC_CMD(msg=False, timeLimit=time_limit_s, threads=threads)
-            prob.solve(solver_cmd)  # type: ignore[reportUnknownMemberType]
+        threads: int = max(1, config.solver_threads)
+        logger.info("HiGHS solve: %d thread(s), time limit %ds", threads, time_limit_s)
+        build_start: float = time.time()
+        stats: Any = solve_with_highs(prob, time_limit_s, threads, config.solver_gap_rel)
 
         solve_end: float = time.time()
 
         # Extract Results
-        status: str = pulp.LpStatus[prob.status]  # type: ignore[index]
-        is_optimal: bool = status == "Optimal"
+        status: str = stats.status.name
+        # A plan is built from any solution, including one found at the time limit
+        is_optimal: bool = bool(stats.has_solution)
 
         if is_optimal and phase_slack:
             slack_kwh: float = sum(float(v.varValue or 0.0) for v in phase_slack)
@@ -1336,11 +1481,12 @@ class KeplerSolver:
         solve_duration: float = solve_end - build_start  # This is just the solve() call duration
         # Count stats
         var_count: int = len(prob.variables())  # type: ignore[reportUnknownMemberType,arg-type]
-        const_count: int = len(prob.constraints)  # type: ignore[reportUnknownMemberType,arg-type]
+        const_count: int = len(prob.constraints())  # type: ignore[reportUnknownMemberType,arg-type]
 
-        # CBC returns its incumbent as "Optimal" when it stops at the limit, so
-        # detect limit hits from the duration rather than the status.
-        time_limit_hit: bool = is_time_limit_hit(solve_duration, time_limit_s)
+        # The duration check also covers a limit reported under another status.
+        time_limit_hit: bool = stats.status == pulp.LpSolveStatus.TimeLimit or is_time_limit_hit(
+            solve_duration, time_limit_s
+        )
         if time_limit_hit:
             logger.warning(
                 "Kepler solver hit its time limit (%.0fs): solve took %.1fs, status %s — "
@@ -1358,14 +1504,21 @@ class KeplerSolver:
             except OSError as exc:
                 logger.warning("Solver failed: %s. Could not write debug LP: %s", status, exc)
 
-            # Map PuLP status to structured PlannerError
+            # Map solver status to structured PlannerError
             details = {"solver_status": status, "solve_duration_s": round(solve_duration, 3)}
-            if prob.status == pulp.LpStatusInfeasible:  # type: ignore[reportUnknownMemberType,reportAttributeAccessIssue]
+            if stats.status == pulp.LpSolveStatus.Infeasible:
                 raise PlannerError(code=PlannerErrorCode.SOLVER_INFEASIBLE, details=details)
-            elif time_limit_hit:
+            if time_limit_hit:
                 raise PlannerError(code=PlannerErrorCode.SOLVER_TIMEOUT, details=details)
-            elif prob.status == pulp.LpStatusUndefined:  # type: ignore[reportUnknownMemberType,reportAttributeAccessIssue]
-                raise PlannerError(code=PlannerErrorCode.SOLVER_UNDEFINED, details=details)
+            raise PlannerError(code=PlannerErrorCode.SOLVER_UNDEFINED, details=details)
+
+        rejection = find_impossible_result(stats, balances, soc_steps)
+        if rejection is not None:
+            logger.error("Rejected impossible solver result (%s): %s", status, rejection)
+            raise PlannerError(
+                code=PlannerErrorCode.SOLVER_UNDEFINED,
+                details={"solver_status": status, **rejection},
+            )
 
         result_slots: list[KeplerResultSlot] = []
         final_total_cost: float = 0.0

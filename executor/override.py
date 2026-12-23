@@ -64,6 +64,10 @@ class SystemState:
     # Power flows
     current_pv_kw: float = 0.0
     current_load_kw: float = 0.0
+    # Total load as actually read this tick (kW) and when HA received it. None when
+    # the sensor is missing, unavailable or non-numeric.
+    load_reading_kw: float | None = None
+    load_reading_at: datetime | None = None
     current_export_kw: float = 0.0
     current_import_kw: float = 0.0
     # Battery charge power (kW, >= 0) from input_sensors.battery_power, after
@@ -138,8 +142,11 @@ class SlotPlan:
     # Set by EV source isolation when it zeroed discharge_kw; such a slot is not a
     # planned hold.
     discharge_blocked_by_ev: bool = False
-    # Same for water-heater source isolation (planned or detected heating).
+    # Water heating full block: the battery must not discharge at all.
     discharge_blocked_by_water: bool = False
+    # Water heating limit: the battery may supply at most this much (the measured
+    # house load, W). None when no limit applies.
+    discharge_cap_w: float | None = None
     # Plan SoC at the start of the slot (previous slot's projection) and the slot
     # bounds, for the SoC-deviation check. None when unknown.
     soc_entry: int | None = None

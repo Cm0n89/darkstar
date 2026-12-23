@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -375,7 +376,10 @@ def _solve_benchmark(
 ) -> tuple[KeplerResult | None, str, bool, bool]:
     """One hindsight solve: (result, solver status, optimal, time limit hit)."""
     try:
-        result = KeplerSolver().solve(KeplerInput(slots, initial, benchmark=bench), config)
+        # The benchmark is exact: no optimality gap.
+        result = KeplerSolver().solve(
+            KeplerInput(slots, initial, benchmark=bench), replace(config, solver_gap_rel=0.0)
+        )
     except PlannerError as exc:
         return None, str(exc.details.get("solver_status") or exc.code.value), False, False
     status = "time_limit" if result.time_limit_hit else result.status_msg

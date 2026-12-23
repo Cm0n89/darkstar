@@ -49,6 +49,7 @@ def _config(rules: Rules, heater: WaterHeaterInput, **extra) -> KeplerConfig:
         water_block_start_penalty_sek=rules.start_pen,
         max_block_hours=rules.max_block_h,
         water_reliability_penalty_sek=100.0,
+        solver_gap_rel=0.0,  # equivalence needs exact optima
         **extra,
     )
 
@@ -91,10 +92,10 @@ def reference_lp_penalty(pattern, hours, rules: Rules, spacing_slots, cap_slots,
     """The previous start/spacing/discomfort/gap_over/block_overshoot rows, heat fixed."""
     T = len(pattern)
     prob = pulp.LpProblem("ref", pulp.LpMinimize)
-    start = pulp.LpVariable.dicts("s", range(T), cat="Binary")
-    disc = pulp.LpVariable.dicts("d", range(T), lowBound=0.0)
-    over = pulp.LpVariable.dicts("g", range(T), lowBound=0.0)
-    ovs = pulp.LpVariable.dicts("o", range(T), lowBound=0.0)
+    start = prob.add_variable_dicts("s", range(T), cat="Binary")
+    disc = prob.add_variable_dicts("d", range(T), lowBound=0.0)
+    over = prob.add_variable_dicts("g", range(T), lowBound=0.0)
+    ovs = prob.add_variable_dicts("o", range(T), lowBound=0.0)
     for t in range(T):
         if t == 0:
             prob += start[t] == pattern[t]
@@ -115,8 +116,8 @@ def reference_lp_penalty(pattern, hours, rules: Rules, spacing_slots, cap_slots,
         + rules.gap_pen * pulp.lpSum(over.values())
         + rules.block_pen * pulp.lpSum(ovs.values())
     )
-    prob.solve(pulp.PULP_CBC_CMD(msg=False))
-    if pulp.LpStatus[prob.status] == "Infeasible":
+    stats = prob.solve(pulp.HiGHS(msg=False, gapRel=0.0))
+    if stats.status == pulp.LpSolveStatus.Infeasible:
         return None
     return pulp.value(prob.objective) or 0.0
 
@@ -126,7 +127,9 @@ def flow_lp_penalty(pattern, hours, rules: Rules, heater, config):
     T = len(pattern)
     flow_plan = plan_water_flow(heater, config, _avg(hours))
     prob = pulp.LpProblem("flow", pulp.LpMinimize)
-    heat = {t: pulp.LpVariable(f"h{t}", lowBound=pattern[t], upBound=pattern[t]) for t in range(T)}
+    heat = {
+        t: prob.add_variable(f"h{t}", lowBound=pattern[t], upBound=pattern[t]) for t in range(T)
+    }
     cost = 0
     if flow_plan.needs_flow:
         terms, _ = build_water_flow(
@@ -142,13 +145,13 @@ def flow_lp_penalty(pattern, hours, rules: Rules, heater, config):
         cost = pulp.lpSum(v * c for v, c in terms)
     if flow_plan.window_overshoot:
         cap = flow_plan.cap_slots
-        ovs = pulp.LpVariable.dicts("o", range(T), lowBound=0.0)
+        ovs = prob.add_variable_dicts("o", range(T), lowBound=0.0)
         for t in range(T - cap):
             prob += pulp.lpSum(heat[j] for j in range(t, t + cap + 1)) <= cap + ovs[t]
         cost = cost + rules.block_pen * pulp.lpSum(ovs.values())
     prob += cost
-    prob.solve(pulp.PULP_CBC_CMD(msg=False))
-    if pulp.LpStatus[prob.status] == "Infeasible":
+    stats = prob.solve(pulp.HiGHS(msg=False, gapRel=0.0))
+    if stats.status == pulp.LpSolveStatus.Infeasible:
         return None
     return pulp.value(prob.objective) or 0.0 or 0.0
 

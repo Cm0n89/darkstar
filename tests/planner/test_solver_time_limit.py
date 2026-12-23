@@ -93,17 +93,14 @@ class TestTimeLimitDetection:
         assert is_time_limit_hit(30.1, 60.0) is False
 
     def test_configured_limit_passed_to_solver(self):
-        real_cbc = pulp.PULP_CBC_CMD
+        real_highs = pulp.HiGHS
         seen: dict = {}
 
-        def recording_cbc(**kwargs):
+        def recording_highs(**kwargs):
             seen.update(kwargs)
-            return real_cbc(**kwargs)
+            return real_highs(**kwargs)
 
-        with (
-            patch("planner.solver.kepler.pulp.GLPK_CMD", side_effect=RuntimeError("no glpk")),
-            patch("planner.solver.kepler.pulp.PULP_CBC_CMD", side_effect=recording_cbc),
-        ):
+        with patch("planner.solver.kepler.pulp.HiGHS", side_effect=recording_highs):
             result = KeplerSolver().solve(_input(), _config(solver_time_limit_s=45))
 
         assert seen["timeLimit"] == 45
@@ -111,7 +108,7 @@ class TestTimeLimitDetection:
         assert result.time_limit_hit is False
 
     def test_optimal_solve_at_limit_warns_and_flags(self, caplog):
-        # CBC reports "Optimal" for its incumbent when it stops at the limit
+        # A limit reached under another status is still detected from the duration
         with (
             caplog.at_level(logging.WARNING, logger="darkstar.kepler"),
             patch("planner.solver.kepler.is_time_limit_hit", return_value=True),

@@ -13,11 +13,12 @@ lightgbm==4.6.0
 nordpool==0.5.1
 open-meteo-solar-forecast==0.1.29
 pandas==3.0.3
-# Held below 4.0 (not yet released as of 2026-07-17) until the
-# prob.constraints dict-access migration in planner/solver/kepler.py is done.
-# Bump the exact pin only, don't reintroduce a range. Lift the hold only after
-# that migration lands (see design.md D4).
-pulp==3.3.2
+# MILP solver: PuLP 4 builds the models, HiGHS (highspy) solves them; orloge and
+# cpsat-logutils are PuLP 4 dependencies, pinned like everything else here.
+cpsat-logutils==1.0.0
+highspy==1.16.1
+orloge==1.0.0
+pulp==4.3.1
 pydantic==2.13.4
 python-dateutil==2.9.0.post0
 python-json-logger==4.1.0

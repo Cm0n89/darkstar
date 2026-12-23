@@ -81,6 +81,9 @@ class ProfileBehavior:
     control_unit: str = "A"
     min_charge_a: float = 1.0
     min_charge_w: float = 10.0
+    # Smallest discharge limit (A) the inverter honours; 0 means no floor. Its idle
+    # mode may still discharge up to this much.
+    min_discharge_a: float = 0.0
     round_step_a: float = 1.0
     round_step_w: float = 100.0
     grid_charge_round_step_w: float | None = None
@@ -132,6 +135,21 @@ class InverterProfile:
                 f"Mode '{mode_intent}' not defined in profile '{self.metadata.name}'"
             )
         return self.modes[mode_intent]
+
+    def discharge_limit_entity(self) -> str | None:
+        """Entity key self_consumption writes the discharge limit to; None if it cannot.
+
+        Only a profile with such a write can limit battery discharge to the house
+        load. The entity must match the profile's control unit.
+        """
+        key = (
+            "max_discharge_power" if self.behavior.control_unit == "W" else "max_discharge_current"
+        )
+        mode = self.modes.get("self_consumption")
+        actions = mode.actions if mode else []
+        if any(a.entity == key and a.value == "{{max_discharge}}" for a in actions):
+            return key
+        return None
 
     def get_entity(self, key: str) -> EntityDefinition:
         """Get entity definition by key. Raises ProfileError if not found."""
@@ -449,6 +467,7 @@ def parse_profile(data: dict[str, Any]) -> InverterProfile:
         control_unit=behavior_data.get("control_unit", "A"),
         min_charge_a=behavior_data.get("min_charge_a", 1.0),
         min_charge_w=behavior_data.get("min_charge_w", 10.0),
+        min_discharge_a=behavior_data.get("min_discharge_a", 0.0),
         round_step_a=behavior_data.get("round_step_a", 1.0),
         round_step_w=behavior_data.get("round_step_w", 100.0),
         grid_charge_round_step_w=behavior_data.get("grid_charge_round_step_w"),

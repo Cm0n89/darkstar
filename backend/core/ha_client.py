@@ -215,13 +215,22 @@ async def get_ha_sensor_float(entity_id: str) -> float | None:
     return _state_float(await get_ha_entity_state(entity_id))
 
 
-async def get_ha_sensor_kw_normalized(
+@dataclass(frozen=True)
+class PowerReading:
+    """One live power reading in kW and when HA last received it (None if unknown)."""
+
+    kw: float
+    updated_at: datetime | None
+
+
+async def get_ha_sensor_kw_reading(
     entity_id: str, *, path_key: str | None = None
-) -> float | None:
-    """Return numeric state of HA sensor normalized to kW (W and MW are scaled).
+) -> PowerReading | None:
+    """Return a live HA power sensor reading normalized to kW, with its freshness time.
 
     The unit comes from ``resolve_power_unit``: the unit HA reports, else the user's
     ``sensor_unit_overrides`` entry, else kW is assumed (with a one-time warning).
+    None when the sensor is missing, unavailable or non-numeric.
     """
     state_data = await get_ha_entity_state(entity_id)
     if not state_data:
@@ -232,11 +241,23 @@ async def get_ha_sensor_kw_normalized(
         return None
 
     try:
-        return normalize_power_for_entity(
+        kw = normalize_power_for_entity(
             raw_value, entity_id, reported_unit_of(state_data), path_key=path_key
         )
     except (TypeError, ValueError):
         return None
+    return None if kw is None else PowerReading(kw, reading_timestamp(state_data))
+
+
+async def get_ha_sensor_kw_normalized(
+    entity_id: str, *, path_key: str | None = None
+) -> float | None:
+    """Return numeric state of HA sensor normalized to kW (W and MW are scaled).
+
+    See ``get_ha_sensor_kw_reading`` for the unit rule.
+    """
+    reading = await get_ha_sensor_kw_reading(entity_id, path_key=path_key)
+    return None if reading is None else reading.kw
 
 
 # ``(timestamp, kW)``; ``None`` marks a state that is not a usable reading (a gap).

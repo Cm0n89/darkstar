@@ -13,6 +13,7 @@ Determines:
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import cast
 
@@ -38,6 +39,49 @@ MIN_SOC_GUARD_REASON = "min SoC reached, blocking discharge"
 EV_ISOLATION_REASON = "EV charging, blocking battery discharge"
 WATER_ISOLATION_REASON = "Water heating, blocking battery discharge"
 EV_WATER_ISOLATION_REASON = "EV and water heating, blocking battery discharge"
+WATER_CAP_REASON = "Water heating, battery limited to house load"
+
+
+def control_unit(inverter_config: InverterConfig, profile: InverterProfile | None) -> str:
+    """Unit of the charge/discharge commands: the profile's, else the config's."""
+    if profile and profile.behavior.control_unit:
+        return profile.behavior.control_unit
+    return inverter_config.control_unit
+
+
+def discharge_floor_a(inverter_config: InverterConfig, profile: InverterProfile | None) -> float:
+    """Smallest discharge limit in A the profile honours; 0 when it has no floor."""
+    if profile is None or control_unit(inverter_config, profile) == "W":
+        return 0.0
+    return profile.behavior.min_discharge_a
+
+
+def discharge_cap_command(
+    cap_w: float,
+    config: ControllerConfig,
+    inverter_config: InverterConfig,
+    profile: InverterProfile | None,
+) -> float:
+    """``cap_w`` as a discharge command: unit converted, floored to the step, at most max.
+
+    Returns 0.0 when the result is below the inverter's smallest usable value, which
+    callers must treat as a full block.
+    """
+    if control_unit(inverter_config, profile) == "W":
+        value = cap_w
+        step = profile.behavior.round_step_w if profile else config.round_step_w
+        maximum = config.max_discharge_w
+    else:
+        value = cap_w / config.nominal_voltage_v
+        step = profile.behavior.round_step_a if profile else config.round_step_a
+        maximum = config.max_discharge_a
+    value = min(value, maximum)
+    if step > 0:
+        # The epsilon keeps an exact multiple from flooring one step down.
+        value = math.floor(value / step + 1e-9) * step
+    if value <= 0 or value < discharge_floor_a(inverter_config, profile):
+        return 0.0
+    return float(value)
 
 
 @dataclass
@@ -55,6 +99,9 @@ class BatteryPlanState:
     # Min-SoC discharge guard (executor-min-soc-discharge-guard D3). Not per-block:
     # enter() never resets it, so it persists across slot changes and replans.
     min_soc_guard: bool = False
+    # SoC held during a water heating full block on inverters whose idle mode can
+    # still discharge. Only ratchets up, so the battery cannot follow it down.
+    water_hold_soc: int | None = None
 
     def enter(self, kind: str | None, target: int | None) -> None:
         """Reset the latch when the block changes."""
@@ -108,6 +155,11 @@ class ControllerDecision:
     # The load balancer cut the charge to protect the main fuse this tick: the
     # write layer must not delay or skip it (no deadband / pacing).
     urgent_reduction: bool = False
+    # Set on a self_consumption tick limited by water heating: the limit (in
+    # control_unit) that must be on the inverter before it may discharge.
+    discharge_cap: float | None = None
+    # SoC target for the idle fallback when that limit cannot be applied.
+    cap_fallback_soc_target: int | None = None
 
 
 class Controller:
@@ -165,6 +217,7 @@ class Controller:
     ) -> ControllerDecision:
         """Apply override actions instead of plan using 4 mode intents."""
         self.plan_state.enter(None, None)
+        self.plan_state.water_hold_soc = None
         actions = override.actions or {}
 
         # Determine mode intent from override type
@@ -263,7 +316,16 @@ class Controller:
             isolation_reason = WATER_ISOLATION_REASON
         else:
             isolation_reason = EV_ISOLATION_REASON
-        if slot.export_kw > 0 and slot.discharge_kw > 0:
+        cap = (
+            discharge_cap_command(
+                slot.discharge_cap_w, self.config, self.inverter_config, self.profile
+            )
+            if slot.discharge_cap_w is not None
+            else None
+        )
+        # While water heating is limited the battery never exports: an export slot
+        # is handled like any other discharge slot.
+        if slot.export_kw > 0 and slot.discharge_kw > 0 and cap is None:
             # Battery discharge to grid - use export mode
             self.plan_state.enter(None, None)
             mode_intent = "export"
@@ -328,15 +390,16 @@ class Controller:
             charge_value, write_charge = self._calculate_charge_limit(slot, state)
         discharge_value, write_discharge = self._calculate_discharge_limit(slot, state)
 
-        # Planned grid export power (kW to W)
-        export_power_w = slot.export_kw * 1000.0
+        # Planned grid export power (kW to W); none while heating limits discharge
+        export_kw = slot.export_kw if cap is None else 0.0
+        export_power_w = export_kw * 1000.0
         max_discharge_power_w = self._max_discharge_power_w()
         if max_discharge_power_w > 0:
             export_power_w = min(export_power_w, max_discharge_power_w)
 
         # Calculate export_with_load_w for Fronius export mode
         # This adds house load to export power so battery delivers both
-        if slot.export_kw > 0:
+        if export_kw > 0:
             step = self.profile.behavior.round_step_w if self.profile else 100.0
             raw_export_with_load = export_power_w + (slot.load_kw * 1000.0)
             export_with_load_w = round(raw_export_with_load / step) * step
@@ -347,6 +410,18 @@ class Controller:
 
         # SoC target from plan
         soc_target = slot.soc_target
+        floor_a = discharge_floor_a(self.inverter_config, self.profile)
+        if not slot.discharge_blocked_by_water and slot.discharge_cap_w is None:
+            # Heating ended. A limited tick keeps the latch: its limit may still
+            # fail to apply (the engine clears or sets it after the writes).
+            self.plan_state.water_hold_soc = None
+        elif mode_intent == "idle" and floor_a > 0:
+            # Idle still lets this inverter discharge a little; the SoC target is
+            # its discharge floor, so hold it at the live SoC.
+            if state.soc_available:
+                self.plan_state.water_hold_soc = max(self.plan_state.water_hold_soc or 0, live_soc)
+            if self.plan_state.water_hold_soc is not None:
+                soc_target = max(soc_target, self.plan_state.water_hold_soc)
 
         # Water heater from plan (scalar + per-device)
         water_temp = self._determine_water_temp(slot)
@@ -370,6 +445,19 @@ class Controller:
             charge_value = max_charge
             write_charge = True
 
+        discharge_cap: float | None = None
+        fallback_soc_target: int | None = None
+        if mode_intent == "self_consumption" and cap is not None:
+            discharge_cap = max_discharge = discharge_value = cap
+            write_discharge = True
+            note = f"{WATER_CAP_REASON} ({cap:g} {unit})"
+            if floor_a > 0:
+                held = self.plan_state.water_hold_soc
+                if state.soc_available:
+                    held = max(held or 0, live_soc)
+                if held is not None:
+                    fallback_soc_target = max(slot.soc_target, held)
+
         reason = self._generate_reason(slot, mode_intent)
         if note:
             reason = f"{reason} | {note}"
@@ -390,6 +478,8 @@ class Controller:
             control_unit=unit,
             source="plan",
             reason=reason,
+            discharge_cap=discharge_cap,
+            cap_fallback_soc_target=fallback_soc_target,
         )
 
     def _update_min_soc_guard(self, state: SystemState, live_soc: int) -> bool:

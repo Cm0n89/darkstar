@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from backend.api.routers.config import get_config
+from backend.core.ha_client import PowerReading
 
 
 def test_api_loads_debug():
@@ -26,9 +27,9 @@ def test_api_loads_debug():
     client = TestClient(app)
 
     with patch(
-        "backend.loads.service.get_ha_sensor_kw_normalized", new_callable=AsyncMock
+        "backend.loads.service.get_ha_sensor_kw_reading", new_callable=AsyncMock
     ) as mock_get:
-        mock_get.return_value = 1.0  # 1.0 kW directly (unit-aware)
+        mock_get.return_value = PowerReading(1.0, None)  # 1.0 kW (unit-aware)
 
         response = client.get("/api/loads/debug")
         assert response.status_code == 200

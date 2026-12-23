@@ -20,12 +20,12 @@ The planner error handler SHALL emit structured error records carrying a `Planne
 - **AND** the diagnostics include solver status, `initial_soc_kwh`, `max_soc_kwh`, and `capacity_kwh`
 
 #### Scenario: Infeasible solver status maps to SOLVER_INFEASIBLE
-- **WHEN** PuLP reports `LpStatusInfeasible` after the solver returns
+- **WHEN** the solver reports the model infeasible
 - **THEN** the emitted error has code `SOLVER_INFEASIBLE`
 - **AND** the diagnostics include the solver status string
 
 #### Scenario: Undefined solver status maps to SOLVER_UNDEFINED
-- **WHEN** PuLP reports `LpStatusUndefined`
+- **WHEN** the solver returns an inconclusive result without a solution
 - **THEN** the emitted error has code `SOLVER_UNDEFINED`
 - **AND** the diagnostics include the solver status string
 
@@ -40,7 +40,7 @@ The planner error handler SHALL emit structured error records carrying a `Planne
 
 #### Scenario: Solver failures mapped to error codes
 - **WHEN** a solver-level failure occurs
-- **THEN** it SHALL be mapped to `SOLVER_INFEASIBLE` (when PuLP reports `LpStatusInfeasible`), `SOLVER_UNDEFINED` (when PuLP reports `LpStatusUndefined`), or `SOLVER_TIMEOUT` (when the solver's `timeLimit` is exceeded)
+- **THEN** it SHALL be mapped to `SOLVER_INFEASIBLE` (the solver reports infeasible), `SOLVER_UNDEFINED` (inconclusive, or the result check rejects it), or `SOLVER_TIMEOUT` (the time limit is reached without a solution)
 - **AND** the solver status string SHALL be included in the diagnostics payload for each
 
 #### Scenario: WebSocket planner_error payload
@@ -668,7 +668,6 @@ When `system.has_water_heater` is `false`, `/api/schedule` SHALL return `water_h
 
 ### Requirement: In-progress slot uses one remaining-time basis
 When planning starts inside a slot, the planner SHALL use the remaining duration `slot_end - now` for slot 0 in every flow, limit and cost: energy balance, surplus sink, battery limits, import/export limits, per-phase fuse row and EV supply bound. Slot-0 forecast energy SHALL be scaled to it, reported kW SHALL be energy divided by it, and the `now_override` path SHALL floor the slot start like the normal path.
-
 
 #### Scenario: Grid limit holds in a partial slot
 - **WHEN** planning starts with 4 minutes left in a slot and the import limit is 11 kW

@@ -150,7 +150,8 @@ def test_price_relative_cheap_and_expensive_day_same_pattern(scale):
 def test_price_spike_slots_get_no_grace_energy():
     prices = [1.0, 1.0, 10.0, 10.0, 1.0, 1.0, 1.0, 1.0] + [1.0] * 8
     energy, _ = _solve_grace(prices, grace_slots=8, next_slots=16)
-    assert energy[2] == energy[3] == 0.0
+    assert energy[2] == pytest.approx(0.0, abs=1e-5)
+    assert energy[3] == pytest.approx(0.0, abs=1e-5)
     assert sum(energy) == pytest.approx(2.0, abs=1e-3)
 
 

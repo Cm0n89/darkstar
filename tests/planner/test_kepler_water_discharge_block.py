@@ -1,10 +1,12 @@
-"""Water heating never runs on battery power (water-heater-battery-isolation)."""
+"""A heater never runs on battery; the battery may still cover the house load."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pulp
+import pytest
 
 from planner.solver.kepler import KeplerSolver
 from planner.solver.types import (
@@ -68,17 +70,83 @@ def _solve(cfg: KeplerConfig, soc: float = 10.0, **kw) -> KeplerResult:  # type:
     return KeplerSolver().solve(KeplerInput(slots=_slots(**kw), initial_soc_kwh=soc), cfg)
 
 
-def test_heating_slot_has_no_discharge_and_idle_slots_still_discharge():
-    baseline = _solve(_config())
-    assert baseline.slots[0].discharge_kwh > 0.1
-    result = _solve(_config(water_heaters=[_heater(FORCED)]))
+HOUSE_KWH = 1.0  # per slot, see _slots
+WATER_KWH = 0.75  # 3 kW over one 15 min slot
+
+
+def _assert_heater_off_battery(result: KeplerResult, pv_kwh: float = 0.0) -> None:
+    for s in result.slots:
+        water_kwh = s.water_heat_kw * 0.25
+        if water_kwh > 0:
+            assert s.discharge_kwh <= HOUSE_KWH + 1e-6
+            assert water_kwh <= s.grid_import_kwh + pv_kwh + 1e-4
+
+
+def test_battery_covers_the_house_but_not_the_heater():
+    result = _solve(_config(water_heaters=[_heater(FORCED)]), soc=80.0 / 10)
     for i in FORCED:
         assert result.slots[i].water_heat_kw > 0
-        assert result.slots[i].discharge_kwh < 1e-6
-    assert any(s.discharge_kwh > 0.1 for s in result.slots[2:4])
+        assert result.slots[i].discharge_kwh == pytest.approx(HOUSE_KWH, abs=1e-4)
+        assert result.slots[i].grid_import_kwh >= WATER_KWH - 1e-4
+    _assert_heater_off_battery(result)
 
 
-def test_boost_slot_has_no_discharge():
+def test_no_battery_export_in_heating_slot():
+    slots = _slots()
+    for slot in slots[:2]:
+        slot.export_price_sek_kwh = 4.9  # below import, so only the battery could export
+    cfg = _config(water_heaters=[_heater(FORCED)])
+    result = KeplerSolver().solve(KeplerInput(slots=slots, initial_soc_kwh=10.0), cfg)
+    for i in FORCED:
+        assert result.slots[i].discharge_kwh <= HOUSE_KWH + 1e-6
+        assert result.slots[i].grid_export_kwh == pytest.approx(0.0, abs=1e-6)
+    # Without a heater the same prices export from the battery.
+    free = KeplerSolver().solve(KeplerInput(slots=slots, initial_soc_kwh=10.0), _config())
+    assert free.slots[0].grid_export_kwh > 0.1
+
+
+def test_no_limit_row_when_house_load_reaches_max_discharge():
+    cfg = _config(water_heaters=[_heater(FORCED)], max_discharge_power_kw=2.0)
+    result = _solve(cfg, soc=8.0)
+    # Max discharge (0.5 kWh) is below the 1 kWh house load: the battery runs flat out.
+    assert result.slots[0].discharge_kwh == pytest.approx(0.5, abs=1e-4)
+    assert result.slots[0].grid_import_kwh >= WATER_KWH - 1e-4
+
+
+def test_two_heaters_share_the_house_limit():
+    heaters = [_heater(FORCED), replace(_heater(FORCED), id="wh2")]
+    result = _solve(_config(water_heaters=heaters), soc=8.0)
+    for i in FORCED:
+        assert result.slots[i].water_heat_kw == pytest.approx(6.0)
+        assert result.slots[i].discharge_kwh <= HOUSE_KWH + 1e-6
+        assert result.slots[i].grid_import_kwh >= 2 * WATER_KWH - 1e-4
+
+
+def test_live_ev_charging_in_heating_slot_blocks_all_discharge():
+    charger = EVChargerInput(
+        id="ev1",
+        max_power_kw=11.0,
+        battery_capacity_kwh=60.0,
+        current_soc_percent=50.0,
+        plugged_in=True,
+        deadline=START + timedelta(minutes=15 * 2),
+        required_kwh=5.0,
+    )
+    result = _solve(_config(water_heaters=[_heater(FORCED)], ev_chargers=[charger]), soc=8.0)
+    for i in FORCED:
+        assert result.slots[i].ev_charger_results["ev1"] > 0
+        assert result.slots[i].discharge_kwh == pytest.approx(0.0, abs=1e-6)
+
+
+def test_forced_heater_above_import_limit_stays_feasible():
+    cfg = _config(water_heaters=[_heater(FORCED)], max_import_power_kw=1.0)
+    result = _solve(cfg, soc=1.0)
+    assert result.is_optimal
+    for i in FORCED:
+        assert result.slots[i].water_heat_kw > 0
+
+
+def test_boost_slot_never_uses_battery_for_the_heater():
     cfg = _config(
         water_heaters=[_heater()],
         excess_pv_slots=[True] * N_SLOTS,
@@ -90,7 +158,8 @@ def test_boost_slot_has_no_discharge():
     result = _solve(cfg, soc=9.9, pv_kwh=5.0)
     boosting = [s for s in result.slots if s.water_heating_boost.get("wh1")]
     assert boosting
-    assert all(s.discharge_kwh < 1e-6 for s in boosting)
+    assert all(s.discharge_kwh <= HOUSE_KWH + 1e-6 for s in boosting)
+    _assert_heater_off_battery(result, pv_kwh=5.0)
 
 
 def test_no_new_binary_variables():
@@ -130,7 +199,7 @@ def test_water_with_assumed_plugged_ev_shares_grid_and_pv_limit():
         ev_kwh = s.ev_charger_results.get("ev1", 0.0) * 0.25
         assert water_kwh + ev_kwh <= s.grid_import_kwh + 1e-4  # pv_kwh is 0
         if water_kwh > 0:
-            assert s.discharge_kwh < 1e-6
+            assert s.discharge_kwh <= HOUSE_KWH + 1e-6
 
 
 def test_benchmark_mode_unaffected_by_water_block():

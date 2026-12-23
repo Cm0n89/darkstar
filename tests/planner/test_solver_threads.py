@@ -1,5 +1,6 @@
-"""kepler-multithread-solver: CBC thread resolution, passing and validation."""
+"""kepler-multithread-solver: solver thread resolution, passing and validation."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +17,12 @@ from planner.solver.adapter import (
     resolve_solver_threads,
 )
 from planner.solver.kepler import KeplerSolver
-from planner.solver.types import KeplerConfig, KeplerInput, KeplerInputSlot
+from planner.solver.types import (
+    KeplerBenchmark,
+    KeplerConfig,
+    KeplerInput,
+    KeplerInputSlot,
+)
 
 
 def _input() -> KeplerInput:
@@ -158,38 +164,61 @@ class TestResolveThreads:
         assert KeplerConfig.solver_threads == 1
 
 
-class TestCbcInvocation:
-    def test_threads_passed_to_cbc_and_glpk_unchanged(self):
-        real_cbc = pulp.PULP_CBC_CMD
+class TestSolverInvocation:
+    def test_threads_and_gap_passed_to_highs(self):
+        real_highs = pulp.HiGHS
         seen: dict = {}
-        glpk_kwargs: dict = {}
 
-        def recording_cbc(**kwargs):
+        def recording_highs(**kwargs):
             seen.update(kwargs)
-            return real_cbc(**kwargs)
+            return real_highs(**kwargs)
 
-        def failing_glpk(**kwargs):
-            glpk_kwargs.update(kwargs)
-            raise RuntimeError("no glpk")
-
-        with (
-            patch("planner.solver.kepler.pulp.GLPK_CMD", side_effect=failing_glpk),
-            patch("planner.solver.kepler.pulp.PULP_CBC_CMD", side_effect=recording_cbc),
-        ):
+        with patch("planner.solver.kepler.pulp.HiGHS", side_effect=recording_highs):
             result = KeplerSolver().solve(_input(), _config(solver_threads=3))
 
         assert seen["threads"] == 3
         assert seen["timeLimit"] == 90
-        assert glpk_kwargs == {"msg": False, "timeLimit": 90}
+        assert seen["gapRel"] == 0.005
         assert result.is_optimal
 
     def test_thread_count_logged(self, caplog):
-        with (
-            caplog.at_level("INFO", logger="darkstar.kepler"),
-            patch("planner.solver.kepler.pulp.GLPK_CMD", side_effect=RuntimeError("no glpk")),
-        ):
+        with caplog.at_level("INFO", logger="darkstar.kepler"):
             KeplerSolver().solve(_input(), _config(solver_threads=2))
         assert any("2 thread" in m for m in caplog.messages)
+
+    def test_changed_thread_count_works_without_restart(self):
+        # HiGHS fixes its pool size per calling thread; solves on one thread with
+        # changing counts must all still succeed.
+        def run() -> list[bool]:
+            return [
+                KeplerSolver().solve(_input(), _config(solver_threads=n)).is_optimal
+                for n in (4, 2, 3, 1, 4)
+            ]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(run).result() == [True] * 5
+        assert run() == [True] * 5
+
+
+class TestBenchmarkGap:
+    def test_hindsight_benchmark_solves_exact(self):
+        from backend.battery_benchmark import _solve_benchmark
+
+        gaps: list[float] = []
+        real_highs = pulp.HiGHS
+
+        def recording_highs(**kwargs):
+            gaps.append(kwargs["gapRel"])
+            return real_highs(**kwargs)
+
+        bench = KeplerBenchmark(terminal_soc_kwh=5.0, no_discharge_slots=[False] * 3)
+        config = _config()
+        with patch("planner.solver.kepler.pulp.HiGHS", side_effect=recording_highs):
+            result, _, optimal, _ = _solve_benchmark(_input().slots, 5.0, bench, config)
+
+        assert result is not None and optimal
+        assert gaps == [0.0]
+        assert config.solver_gap_rel == 0.005
 
 
 class TestDefaultsAndValidation:
