@@ -3,6 +3,7 @@
 import logging
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -31,7 +32,7 @@ from executor.controller import (
 )
 from executor.engine import ExecutorEngine
 from executor.override import OverrideResult, OverrideType, SlotPlan, SystemState
-from executor.profiles import load_profile
+from executor.profiles import load_profile, load_profile_yaml, parse_profile
 
 
 @pytest.fixture
@@ -194,12 +195,24 @@ def _limit_entity(profile):
 
 
 class TestCapability:
-    @pytest.mark.parametrize("profile", [DEYE, SUNGROW, GENERIC], ids=lambda p: p.metadata.name)
+    @pytest.mark.parametrize(
+        "profile", [DEYE, SUNGROW, GENERIC, FRONIUS], ids=lambda p: p.metadata.name
+    )
     def test_profiles_that_can_limit(self, profile):
         assert _dispatcher(profile).discharge_limit_entity() == _limit_entity(profile)
 
-    def test_fronius_cannot(self):
-        assert _dispatcher(FRONIUS).discharge_limit_entity() is None
+    def test_fronius_without_the_limit_entity_cannot(self):
+        dispatcher = _dispatcher(FRONIUS)
+        del dispatcher.config.inverter.custom_entities["max_discharge_power"]
+        assert dispatcher.discharge_limit_entity() is None
+
+    def test_limited_mode_must_write_the_limit(self):
+        data = load_profile_yaml(Path("profiles/fronius.yaml"))
+        assert parse_profile(data).validate()[0]
+        data["modes"]["limited_discharge"]["actions"].pop()
+        valid, errors = parse_profile(data).validate()
+        assert not valid
+        assert any("limited_discharge" in e for e in errors)
 
     def test_unresolved_entity_cannot(self):
         dispatcher = _dispatcher(GENERIC)
@@ -534,6 +547,7 @@ class TestEngineWaterIsolation:
     async def test_profile_without_limit_is_idle(self, engine):
         engine.inverter_profile = FRONIUS
         engine.dispatcher = _dispatcher(FRONIUS)
+        del engine.dispatcher.config.inverter.custom_entities["max_discharge_power"]
         passed, decision = await self._tick(engine, self._slot(), water_kw=2.0)
         assert passed.discharge_blocked_by_water is True
         assert decision.mode_intent == "idle"
@@ -724,6 +738,168 @@ class TestDispatcherDischargeLimit:
             _controller_decide(SlotPlan(discharge_kw=2.0, soc_target=20), profile=GENERIC)
         )
         assert float(ha.states[entity]) == 185
+
+
+MODE = "select.work_mode"
+LIMIT = "number.max_discharge_power"
+
+
+class FroniusHA(FakeHA):
+    """fronius_modbus: the limit exists only in its own mode and starts at maximum.
+
+    With ``stale`` a written limit is not shown until ``poll()``.
+    """
+
+    def __init__(self, mode="auto", stale=False):
+        super().__init__({MODE: mode, LIMIT: "unavailable"})
+        self.stale = stale
+        self.register = 10240.0
+
+    async def _write(self, entity_id, value):
+        if entity_id in self.fail:
+            raise HACallError(f"write refused: {entity_id}")
+        self.writes.append((entity_id, value))
+        if entity_id == MODE:
+            self.states[MODE] = str(value)
+            limited = value == "Discharge Limit"
+            self.register = 10240.0
+            self.states[LIMIT] = "10240.0" if limited else "unavailable"
+        elif entity_id == LIMIT and entity_id not in self.ignore:
+            self.register = float(value)
+            if not self.stale:
+                self.poll()
+        return True
+
+    set_number = set_select_option = _write
+
+    def poll(self):
+        self.states[LIMIT] = str(self.register)
+
+
+class TestFroniusDischargeLimit:
+    @pytest.fixture(autouse=True)
+    def _clock(self):
+        """No real waiting; ``self.now`` is the dispatcher's monotonic clock."""
+        self.now = 1000.0
+        with (
+            patch("executor.actions.asyncio.sleep", new=AsyncMock()),
+            patch("executor.actions.time.monotonic", side_effect=lambda: self.now),
+        ):
+            yield
+
+    @staticmethod
+    def _capped(cap_w=1000.0):
+        return _controller_decide(
+            SlotPlan(discharge_kw=2.0, soc_target=20, discharge_cap_w=cap_w), profile=FRONIUS
+        )
+
+    @staticmethod
+    def _plain():
+        return _controller_decide(SlotPlan(discharge_kw=2.0, soc_target=20), profile=FRONIUS)
+
+    @pytest.mark.parametrize("mode", ["auto", "block_discharging", "charge_from_grid"])
+    @pytest.mark.asyncio
+    async def test_mode_first_then_limit(self, mode):
+        ha = FroniusHA(mode)
+        decision = self._capped()
+        results = await _dispatcher(FRONIUS, ha).execute(decision)
+        assert ha.writes == [(MODE, "Discharge Limit"), (LIMIT, 1000.0)]
+        assert all(r.success for r in results)
+        assert decision.mode_intent == "self_consumption"
+        assert decision.discharge_value == 1000.0
+
+    @pytest.mark.asyncio
+    async def test_mode_is_not_selected_again(self):
+        """Selecting it again would reset the limit to maximum."""
+        ha = FroniusHA()
+        dispatcher = _dispatcher(FRONIUS, ha)
+        for cap_w in (1000.0, 1000.0, 800.0):
+            await dispatcher.execute(self._capped(cap_w))
+        assert ha.writes == [(MODE, "Discharge Limit"), (LIMIT, 1000.0), (LIMIT, 800.0)]
+
+    @pytest.mark.asyncio
+    async def test_auto_after_heating(self):
+        ha = FroniusHA()
+        dispatcher = _dispatcher(FRONIUS, ha)
+        await dispatcher.execute(self._capped())
+        await dispatcher.execute(self._plain())
+        assert ha.states[MODE] == "Auto"
+
+    @pytest.mark.parametrize("failing", [MODE, LIMIT])
+    @pytest.mark.asyncio
+    async def test_failure_blocks_and_waits_before_retry(self, failing):
+        ha = FroniusHA()
+        ha.fail.add(failing)
+        dispatcher = _dispatcher(FRONIUS, ha)
+        decision = self._capped()
+        results = await dispatcher.execute(decision)
+        assert decision.mode_intent == "idle"
+        assert "Discharge limit not applied" in decision.reason
+        assert {r.applied_mode for r in results} == {"idle"}
+        ha.fail.clear()
+        ha.writes.clear()
+        self.now += 299
+        results = await dispatcher.execute(self._capped())
+        assert (MODE, "Discharge Limit") not in ha.writes
+        assert ha.states[MODE] == "Block Discharging"
+        assert [r for r in results if not r.success and not r.skipped] == []
+        self.now += 2
+        await dispatcher.execute(self._capped())
+        assert ha.states[MODE] == "Discharge Limit"
+        assert ha.states[LIMIT] == "1000.0"
+
+    @pytest.mark.asyncio
+    async def test_stale_read_back_is_not_a_failure(self):
+        ha = FroniusHA(stale=True)
+        dispatcher = _dispatcher(FRONIUS, ha)
+        decision = self._capped()
+        await dispatcher.execute(decision)
+        assert ha.states[LIMIT] == "10240.0"
+        assert decision.mode_intent == "self_consumption"
+        ha.poll()
+        self.now += 60
+        decision = self._capped()
+        await dispatcher.execute(decision)
+        assert decision.mode_intent == "self_consumption"
+        assert ha.states[MODE] == "Discharge Limit"
+
+    @pytest.mark.parametrize("interval", [5, 60])
+    @pytest.mark.asyncio
+    async def test_limit_never_taken_blocks(self, interval):
+        ha = FroniusHA()
+        ha.ignore.add(LIMIT)
+        dispatcher = _dispatcher(FRONIUS, ha)
+        intents = []
+        for _ in range(12):
+            decision = self._capped()
+            await dispatcher.execute(decision)
+            intents.append((self.now - 1000.0, decision.mode_intent))
+            self.now += interval
+        assert {i for t, i in intents if t < 45} == {"self_consumption"}
+        assert {i for t, i in intents if 45 <= t < 300} == {"idle"}
+
+    @pytest.mark.asyncio
+    async def test_read_back_rounded_up_a_watt_is_accepted(self):
+        ha = FroniusHA()
+        dispatcher = _dispatcher(FRONIUS, ha)
+        await dispatcher.execute(self._capped())
+        ha.states[LIMIT] = "1001.0"
+        self.now += 60
+        decision = self._capped()
+        await dispatcher.execute(decision)
+        assert decision.mode_intent == "self_consumption"
+
+    @pytest.mark.asyncio
+    async def test_outside_reset_is_limited_again(self):
+        """Another Modbus client lifting the limit is corrected on the next tick."""
+        ha = FroniusHA()
+        dispatcher = _dispatcher(FRONIUS, ha)
+        await dispatcher.execute(self._capped())
+        await dispatcher.execute(self._capped())
+        ha.states[LIMIT] = "10240.0"
+        self.now += 60
+        await dispatcher.execute(self._capped())
+        assert ha.states[LIMIT] == "1000.0"
 
 
 class TestTotalWaterPower:

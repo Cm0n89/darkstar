@@ -5,7 +5,7 @@
 
 metadata:
   name: "fronius"
-  version: "2.0.0"
+  version: "2.1.0"
   schema_version: 2
   status: tested
   description: "Fronius GEN24 hybrid inverters using Watts-based control"
@@ -71,6 +71,19 @@ entities:
     description: "Grid discharge power (Watts) - used in Discharge to Grid mode"
     required: true
 
+  max_discharge_power:
+    match:
+      domain: [number]
+      integration: ['fronius', 'modbus']
+      entity_id_regex: "discharge[ _]limit"
+      name_regex: "discharge[ _]limit"
+      unit: [W]
+    default_entity: null
+    domain: "number"
+    category: "battery"
+    description: "Discharge limit (Watts) - used in Discharge Limit mode while water heats. Without it discharge is blocked instead"
+    required: false
+
   export_power_limit_enable:
     match:
       domain: [select]
@@ -129,6 +142,17 @@ modes:
         value: "Block Discharging"
         settle_ms: 500
 
+  # Water heating: the battery covers the house but not the heater. The limit
+  # entity is unavailable until the mode is selected, so the mode comes first.
+  limited_discharge:
+    description: "Limited discharge - PV charging free, discharge capped"
+    actions:
+      - entity: "work_mode"
+        value: "Discharge Limit"
+        settle_ms: 500
+      - entity: "max_discharge_power"
+        value: "{{max_discharge}}"
+
 behavior:
   control_unit: "W"
   min_charge_w: 100.0
@@ -153,6 +177,8 @@ behavior:
 # 3. POWER RESET:
 #    After changing modes, power values are automatically reset to 0.
 #    You must set the power value AFTER selecting the mode.
+#    This is Grid Charge Power and Grid Discharge Power. The Discharge Limit
+#    is instead set to its maximum each time its mode is selected (1.4.2).
 #
 # 4. FIRMWARE:
 #    Update GEN24 inverter firmware to 1.34.6-1 or higher.
@@ -173,6 +199,10 @@ behavior:
 #    - Discharge to Grid: Uses 'Grid Discharge Power' entity
 #    - Block discharging: Only PV charging allowed
 #    - Block charging: Only discharging allowed
+#    - Discharge Limit: PV charging is free, discharging up to 'Discharge limit'
+#      (W, step 10). The entity is unavailable in Auto, Charge from Grid,
+#      Discharge to Grid and Block Discharging, and can show its old value for
+#      about 10 s after a write.
 #
 # 8. EXPORT LIMIT:
 #    Export limit works independently of storage mode.

@@ -26,7 +26,7 @@ import aiohttp
 
 from .config import ExecutorConfig
 from .controller import ControllerDecision
-from .profiles import InverterProfile, ModeAction
+from .profiles import LIMITED_DISCHARGE_MODE, InverterProfile, ModeAction, ModeDefinition
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,11 @@ NUMBER_DOMAINS = ("number", "input_number")
 REVERT_MIN_AGE_S = 30.0
 # A raised water heating discharge limit waits this long after the last write.
 CAP_RAISE_MIN_INTERVAL_S = 300.0
+# limited_discharge mode: how long an accepted limit may still read back as the old
+# value (integrations that poll the inverter), and how long to stay blocked before
+# trying again after a failure, since each try briefly allows unlimited discharge.
+CAP_CONFIRM_MAX_S = 45.0
+CAP_RETRY_INTERVAL_S = 300.0
 _NO_STATE_VALUES = frozenset({"", "unavailable", "unknown", "none"})
 # States of an entity whose device or integration is down: writes are skipped.
 _UNAVAILABLE_STATES = frozenset({"unavailable", "unknown"})
@@ -714,6 +719,10 @@ class ActionDispatcher:
         # entity (entity_id -> (value, monotonic time)), and undrained revert events.
         self._verified_command: dict[str, tuple[Any, float]] = {}
         self._revert_events: list[RevertEvent] = []
+        # limited_discharge mode: (limit, monotonic time of the first write) not yet
+        # read back, and until when a failed limit is not tried again.
+        self._unconfirmed_cap: tuple[float, float] | None = None
+        self._cap_retry_at: float = 0.0
 
     def drain_revert_events(self) -> list[RevertEvent]:
         """Return and clear the revert events recorded since the last drain."""
@@ -810,6 +819,88 @@ class ActionDispatcher:
                 message=f"Limit still reads {read_back:g}, above {cap:g}",
             )
         return result, remaining, result.success
+
+    async def _run_limited_discharge(
+        self, decision: ControllerDecision, mode_def: ModeDefinition, cap: float
+    ) -> tuple[list[ActionResult], ActionResult, bool]:
+        """Run the limited_discharge mode: its actions in order, the limit included.
+
+        For inverters where the limit entity only exists in its own mode, so the
+        mode must be selected first. Discharge is unlimited between those two
+        writes. Returns ``(results, limit_result, applied)``; it stops at the
+        first failure, and then the caller must block discharge.
+        """
+
+        def failed(message: str) -> ActionResult:
+            return ActionResult(
+                action_type="discharge_limit",
+                success=False,
+                message=message,
+                requested_mode=decision.mode_intent,
+                applied_mode=decision.mode_intent,
+            )
+
+        now = time.monotonic()
+        if now < self._cap_retry_at:
+            # Already reported when it failed; skipped so it is not alerted every tick.
+            result = failed("Discharge limit failed recently, not retried yet")
+            result.skipped = True
+            return [result], result, False
+
+        key = self.profile.discharge_limit_entity() if self.profile else None
+        entity_id = self.discharge_limit_entity()
+        # An integer read-back can round a watt above the command.
+        tolerance = 1.01 if decision.control_unit == "W" else 0.01
+
+        if self._unconfirmed_cap is not None and entity_id:
+            limit, written_at = self._unconfirmed_cap
+            current = _finite_float(await self.ha.get_state_value(entity_id))
+            if current is None or current <= limit + tolerance:
+                self._unconfirmed_cap = None
+            elif now - written_at >= CAP_CONFIRM_MAX_S:
+                self._unconfirmed_cap = None
+                self._cap_retry_at = now + CAP_RETRY_INTERVAL_S
+                result = failed(f"Limit still reads {current:g}, above {limit:g}")
+                return [result], result, False
+
+        results: list[ActionResult] = []
+        limit_result: ActionResult | None = None
+        for action in mode_def.actions:
+            is_limit = action.entity == key and action.value == "{{max_discharge}}"
+            result = await self._execute_action(
+                action, decision, decision.mode_intent, cap=cap if is_limit else None
+            )
+            if is_limit and result.success:
+                read_back = _finite_float(result.verified_value)
+                if read_back is not None and read_back > cap + tolerance:
+                    if self._values_match(str(result.previous_value), read_back):
+                        # Old value: the integration has not polled since the write.
+                        first_write = (
+                            self._unconfirmed_cap[1]
+                            if self._unconfirmed_cap is not None
+                            else time.monotonic()
+                        )
+                        self._unconfirmed_cap = (cap, first_write)
+                    else:
+                        result = replace(
+                            result,
+                            success=False,
+                            message=f"Limit reads {read_back:g}, above {cap:g}",
+                        )
+            results.append(result)
+            if is_limit:
+                limit_result = result
+            if not result.success:
+                self._unconfirmed_cap = None
+                self._cap_retry_at = time.monotonic() + CAP_RETRY_INTERVAL_S
+                return results, result, False
+            if action.settle_ms and action.settle_ms > 0 and not result.skipped:
+                await asyncio.sleep(action.settle_ms / 1000.0)
+
+        if limit_result is None:
+            limit_result = failed("Profile cannot limit discharge")
+            return [*results, limit_result], limit_result, False
+        return results, limit_result, True
 
     def last_write_at(self, entity_id: str) -> float | None:
         """Monotonic time of the last successful write to `entity_id`."""
@@ -1107,8 +1198,17 @@ class ActionDispatcher:
 
         cap = decision.discharge_cap
         if cap is not None and mode_intent == "self_consumption":
-            limit_result, actions, applied = await self._apply_discharge_cap(decision, actions, cap)
-            results.append(limit_result)
+            limited_mode = self.profile.modes.get(LIMITED_DISCHARGE_MODE)
+            if limited_mode is not None:
+                results, limit_result, applied = await self._run_limited_discharge(
+                    decision, limited_mode, cap
+                )
+                mode_def, actions = limited_mode, []
+            else:
+                limit_result, actions, applied = await self._apply_discharge_cap(
+                    decision, actions, cap
+                )
+                results.append(limit_result)
             if applied:
                 # The limit actually on the inverter (a damped rise keeps the old one).
                 effective = _finite_float(limit_result.new_value)
@@ -1129,7 +1229,10 @@ class ActionDispatcher:
                 )
                 mode_def = self.profile.get_mode(mode_intent)
                 actions = list(mode_def.actions)
-                limit_result.applied_mode = mode_intent
+                for result in results:
+                    result.applied_mode = mode_intent
+        else:
+            self._unconfirmed_cap = None
 
         for action in actions:
             result = await self._execute_action(action, decision, mode_intent)

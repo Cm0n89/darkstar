@@ -32,6 +32,9 @@ VALID_TEMPLATES = frozenset(
     ]
 )
 REQUIRED_MODES = frozenset(["charge", "export", "self_consumption", "idle"])
+# Optional: replaces self_consumption while water heating limits discharge, for
+# inverters where the limit can only be written after its own mode is selected.
+LIMITED_DISCHARGE_MODE = "limited_discharge"
 SETUP_NOTICE_SEVERITIES = frozenset(["info", "warning"])
 SETUP_NOTICE_KEYS = frozenset(["title", "severity", "items"])
 
@@ -137,15 +140,16 @@ class InverterProfile:
         return self.modes[mode_intent]
 
     def discharge_limit_entity(self) -> str | None:
-        """Entity key self_consumption writes the discharge limit to; None if it cannot.
+        """Entity key the discharge limit is written to; None if the profile has none.
 
-        Only a profile with such a write can limit battery discharge to the house
-        load. The entity must match the profile's control unit.
+        Only a profile that writes the limit in its limited_discharge mode, or else in
+        self_consumption, can limit battery discharge to the house load. The entity
+        must match the profile's control unit.
         """
         key = (
             "max_discharge_power" if self.behavior.control_unit == "W" else "max_discharge_current"
         )
-        mode = self.modes.get("self_consumption")
+        mode = self.modes.get(LIMITED_DISCHARGE_MODE) or self.modes.get("self_consumption")
         actions = mode.actions if mode else []
         if any(a.entity == key and a.value == "{{max_discharge}}" for a in actions):
             return key
@@ -212,6 +216,12 @@ class InverterProfile:
                 errors.append(f"Missing required mode: {mode_name}")
             elif not self.modes[mode_name].actions:
                 errors.append(f"Mode '{mode_name}' has no actions defined")
+
+        if LIMITED_DISCHARGE_MODE in self.modes and self.discharge_limit_entity() is None:
+            errors.append(
+                f"Mode '{LIMITED_DISCHARGE_MODE}' must write {{{{max_discharge}}}} to the "
+                "discharge limit entity of the profile's control_unit"
+            )
 
         detect: Any = self.metadata.detect
         if not isinstance(detect, dict):

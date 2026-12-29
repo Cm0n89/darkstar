@@ -80,9 +80,14 @@ entities:
     required: true
 
 # ==============================================================================
-# MODES - Ordered action lists (4 modes only)
+# MODES - Ordered action lists (4 required modes, 1 optional)
 # ==============================================================================
 # The executor uses exactly 4 mode intents: charge, export, idle, self_consumption
+# Optional 5th mode limited_discharge: used instead of self_consumption while water
+# heating limits discharge. Only for inverters whose limit can not be written before
+# its own mode is selected; it must write {{max_discharge}} to max_discharge_power
+# (control_unit W) or max_discharge_current (A). Other profiles write that limit in
+# self_consumption, where it is applied before the mode.
 # Each mode defines an ordered list of entity+value actions. Top-to-bottom execution.
 # Use dynamic templates: {{charge_value}}, {{discharge_value}}, {{soc_target}},
 # {{export_power_w}}, {{max_charge}}, {{max_discharge}}
